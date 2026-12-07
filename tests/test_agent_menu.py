@@ -51,9 +51,17 @@ def bound_command(line, key):
     return m.group(1)
 
 
+FORWARD_QUOTED = '"select-pane -t = ; send-keys -M"'
+
+
 def split_plain(cmd):
     """(condition, else-branch) of the plain key's bound command:
-    if-shell -F -t = "COND" { select-pane -t = ; send-keys -M } { MENU }"""
+    if-shell -F -t = "COND" { select-pane -t = ; send-keys -M } { MENU }
+    from tmux 3.4 on; tmux 3.2 and 3.3 print each { } block as a quoted,
+    escaped string instead, so MENU comes back unescaped from either."""
+    m = re.match(r'^if-shell -F -t = "([^"]*)" ' + re.escape(FORWARD_QUOTED) + r' "(.*)"$', cmd)
+    if m:
+        return m.group(1), re.sub(r"\\(.)", r"\1", m.group(2))
     m = re.match(r'^if-shell -F -t = "([^"]*)" ' + re.escape(FORWARD) + r" \{ (.*) \}$", cmd)
     assert m, cmd
     return m.group(1), m.group(2)
@@ -129,7 +137,7 @@ class Bindings(Server):
 
     def test_the_agent_test_comes_before_mouse_mode(self):
         cond, menu = split_plain(bound_command(self.keys(self.pt, PLAIN), PLAIN))
-        m = re.match(r"^#\{\|\|:#\{&&:#\{!:#\{m/r:(.*?),#\{pane_title\}\}\},#\{mouse_any_flag\}\},", cond)
+        m = re.match(r"^#\{\|\|:#\{&&:#\{\?#\{m/r:(.*?),#\{pane_title\}\},0,1\},#\{mouse_any_flag\}\},", cond)
         self.assertTrue(m, f"the condition does not open with the agent test: {cond}")
         self.assertEqual(cond.count("mouse_any_flag"), 1, cond)
         # one definition of an agent pane: every agent item uses the same regex

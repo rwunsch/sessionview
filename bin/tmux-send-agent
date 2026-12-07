@@ -28,6 +28,7 @@ case "${1:-}" in
 esac
 
 pane="${1:?usage: tmux-send-agent <pane> [words...]}"; shift || true
+say() { tmux display-message -t "$pane" "${1//\#/##}"; }   # literal, on every tmux (see below)
 [ "${1:-}" = "--" ] && shift
 subject="${*:-speak} EOM"
 
@@ -38,13 +39,16 @@ from="$("$here/sessionview-from")"
 message_bin="$(command -v message || true)"
 [ -n "$message_bin" ] || message_bin="$HOME/.local/bin/message"
 if [ ! -x "$message_bin" ]; then
-  tmux display-message -l -t "$pane" "agent menu: no 'message' command (install sessionmail)"
+  say "agent menu: no 'message' command (install sessionmail)"
   exit 3
 fi
 
 # The title is the pane's own text (OSC 2 sets it), so every status line
-# that may carry it, or a send error, is shown with -l: literal, never a
-# format. Without -l a title of `a #{host}` showed the host name.
+# that may carry it, or a send error, is shown literally, never as a format.
+# Without that a title of `a #{host}` showed the host name. Every # is
+# doubled (## is one literal # in every tmux), which covers #{...}, #(...)
+# and #[...] alike; display-message -l would say the same, but only from
+# tmux 3.4 on, and 3.2 refuses the flag ("unknown option -- l").
 title="$(tmux display-message -p -t "$pane" '#{pane_title}')"
 
 to=""
@@ -64,7 +68,7 @@ if [ -z "$to" ]; then
   addr="$(printf '%s\n' "$title" | grep -oE '[a-z_][a-z0-9_+-]*\.[A-Za-z0-9][A-Za-z0-9._-]*(\+[A-Za-z0-9._-]+)*' | head -1 || true)"
   [ -n "$addr" ] || addr="$(printf '%s\n' "$title" | sed -nE 's/^[^ ]+ ([a-z][a-z0-9_-]*):.*$/\1/p' | head -1 || true)"
   if [ -z "$addr" ]; then
-    tmux display-message -l -t "$pane" "agent menu: no agent address in pane title '$title'"
+    say "agent menu: no agent address in pane title '$title'"
     exit 2
   fi
   # drop a trailing sid however it is hung on (+sid or .sid); keep a real +ext
@@ -78,8 +82,8 @@ fi
 # SESSIONVIEW_FROM carries the name resolved above, so it is resolved once.
 if out="$(SESSIONVIEW_FROM="$from" \
             "$here/sessionview-send" "$to" --subject "$subject" --no-body </dev/null 2>&1)"; then
-  tmux display-message -l -t "$pane" "sent '${subject% EOM}' -> $shown (from $from)"
+  say "sent '${subject% EOM}' -> $shown (from $from)"
 else
-  tmux display-message -l -t "$pane" "send FAILED -> $shown: ${out##*$'\n'}"
+  say "send FAILED -> $shown: ${out##*$'\n'}"
   exit 1
 fi

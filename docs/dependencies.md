@@ -65,7 +65,9 @@ else.
 | show-me | The skills, which use it to move your view to a pane or a file. Referenced, not bundled. | The skills cannot move your view. | Its own install. | Its own upgrade. |
 
 macOS also ships what the rest uses: `pbcopy` for Copy, and bash 3.2 for
-sessionview's bash tools, which use no bash 4 construct.
+sessionview's bash tools, which use no bash 4 construct. Off macOS, Copy
+uses wl-copy, xclip, xsel or WSL's clip.exe, whichever is there
+(`sessionview clip which` names it), else the tmux paste buffer.
 
 **Mail across machines** is sessionmail's, not sessionview's: sessionview
 never talks to a mail server. sessionmail's `message send` writes each copy
@@ -97,11 +99,13 @@ Status: pending a ruling.
 
 - **What uses it:** everything. `sessionview` is an outer tmux holding the
   sidebar's pane and your session's; every project is a tmux session and
-  every tab a tmux window. It needs 3.7 or newer.
+  every tab a tmux window. It needs 3.4 or newer for all of it; 3.2 and
+  3.3 run it with less (docs/decisions/tmux-floor.md).
 - **Without it:** sessionview does not run, and `sessionview install
-  --check` says MISSING and not ready. Below 3.7 it says MISSING too: an
-  older tmux can arrive without a word from its installer.
-- **Where it comes from today:** Homebrew.
+  --check` says MISSING and not ready. Below 3.2 it says MISSING too; on
+  3.2 and 3.3 it says WARN and names what is lost.
+- **Where it comes from today:** Homebrew on macOS; the distro's package
+  on Linux when it is 3.4 or newer, else `pixi global install tmux`.
 
 ### [notmuch][notmuch]
 

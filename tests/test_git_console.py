@@ -29,6 +29,23 @@ exec sleep 600
 """
 
 
+_WINDOW_RESIZED = None
+
+
+def window_resized_hook():
+    """Whether this tmux has the window-resized hook (3.2 has not: "invalid
+    option"). Asked once, of a throwaway private server. Without it the console's
+    resize check is the session's client-resized and after-resize-window hooks,
+    each at index = the console's pane number (bin/sessionview-session)."""
+    global _WINDOW_RESIZED
+    if _WINDOW_RESIZED is None:
+        support.require_tmux()
+        with support.private_tmux("wrprobe") as t:
+            t.tmux("-f", "/dev/null", "new-session", "-d", "-s", "p")
+            _WINDOW_RESIZED = t.tmux("set-hook", "-w", "-t", "=p:", "window-resized", "display-message x").returncode == 0
+    return _WINDOW_RESIZED
+
+
 class ConsoleBase(unittest.TestCase):
     TAG = "gitc"
     SHIM_CONFIG = True      # the home layer's git entry types the shim, not `lazygit`
@@ -232,12 +249,18 @@ class Scope(ConsoleBase):
         self.assertEqual(self.hooks("-wg"), wg, "a global window hook changed")
         self.assertEqual(self.tm("show-options", "-gv", "focus-events"), fe)
         mine = self.hooks("-w", "-t", "=alpha:git")
-        self.assertEqual([h.split("[")[0] for h in mine], ["window-pane-changed", "window-resized"], mine)
+        if window_resized_hook():
+            self.assertEqual([h.split("[")[0] for h in mine], ["window-pane-changed", "window-resized"], mine)
+        else:   # tmux 3.2: the resize check is the session's, and the only session hooks
+            self.assertEqual([h.split("[")[0] for h in mine], ["window-pane-changed"], mine)
+            self.assertEqual([h.split("[")[0] for h in self.hooks("-t", "=alpha:")],
+                             ["after-resize-window", "client-resized"])
         for _, n, _ in self.pt.windows("alpha"):
             if n != "git":
                 self.assertEqual(self.hooks("-w", "-t", f"=alpha:{n}"), [], n)
         self.assertEqual(self.hooks("-w", "-t", "=seed:0"), [], "another session's window")
-        self.assertEqual(self.hooks("-t", "=alpha"), [], "a session hook")
+        if window_resized_hook():
+            self.assertEqual(self.hooks("-t", "=alpha"), [], "a session hook")
 
 
 class WindowFlag(ConsoleBase):
@@ -251,7 +274,7 @@ class WindowFlag(ConsoleBase):
         self.assertTrue(p[0]["active"])
         self.assertEqual(p[1]["height"], 1)
         self.assertEqual(p[1]["path"], self.repo)
-        self.assertEqual(len(self.hooks("-w", "-t", "=alpha:git")), 2)
+        self.assertEqual(len(self.hooks("-w", "-t", "=alpha:git")), 2 if window_resized_hook() else 1)
         self.assertEqual(self.hooks("-w", "-t", "=alpha:first"), [])
         self.tm("resize-window", "-t", "=alpha:git", "-y", "50")
         self.tm("select-pane", "-t", p[1]["id"])
@@ -358,7 +381,7 @@ class StoreAdd(ConsoleBase):
         self.assertEqual(p[1]["height"], 1)
         self.assertEqual(p[1]["path"], os.path.join(self.fx.path("fx-legacy"), "scripts"))
         self.assertEqual(len(self.panes("=fx-legacy:slipbox")), 1)
-        self.assertEqual(len(self.hooks("-w", "-t", "=fx-legacy:scripts")), 2)
+        self.assertEqual(len(self.hooks("-w", "-t", "=fx-legacy:scripts")), 2 if window_resized_hook() else 1)
 
 
 if __name__ == "__main__":

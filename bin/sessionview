@@ -20,6 +20,7 @@
 #   sessionview usermail   your own mail: find-or-create its one session
 #   sessionview from       the name your mail is sent as (mail_from, else $USER)
 #   sessionview sidebar-toggle   hide the sidebar, or show it again
+#   sessionview clip copy|paste   the system clipboard (macOS, Wayland, X11, WSL)
 #   sessionview sidebar    the sidebar under its supervisor (the frame's left
 #                    pane runs this). In it: q reloads, Q quits.
 #
@@ -60,7 +61,7 @@ version() {
 case "${1:-}" in
   -h|--help|help) usage; exit 0;;
   --version) version; exit;;
-  config|session|messages|install|autostart|terminal|usermail|from|sidebar-toggle|show)
+  config|session|messages|install|autostart|terminal|usermail|from|sidebar-toggle|show|clip)
     export SESSIONVIEW_ROOT; sub="$1"; shift; exec "$SESSIONVIEW_ROOT/bin/sessionview-$sub" "$@";;
   sidebar)
     case "${2:-}" in -h|--help) export SESSIONVIEW_ROOT; exec "$SESSIONVIEW_ROOT/bin/tmux-sidebar" "$2";; esac

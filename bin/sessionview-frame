@@ -180,7 +180,7 @@ o set -t "$F" focus-events on        # the sidebar closes its menu when a click 
 o set -t "$F" mouse on
 o set -t "$F" escape-time 0
 o set -t "$F" focus-events on
-o set -t "$F" allow-passthrough on
+o set -t "$F" allow-passthrough on 2>/dev/null   # tmux 3.3+; older tmux has no passthrough to allow
 o set -t "$F" detach-on-destroy on
 o set -t "$F" set-titles on
 o set -t "$F" set-titles-string "sessionview: #{pane_title}"

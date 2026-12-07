@@ -192,6 +192,7 @@ class TrailingSlotRefuses(unittest.TestCase):
         ["sessionview-install", "--check", "--bogus"],
         ["sessionview-install", "--relink", "--bogus"],
         ["sessionview-from", "--bogus"],
+        ["sessionview-clip", "which", "--bogus"],
         ["sessionview-config", "path", "--bogus"],
         ["sessionview-config", "get", "width", "--bogus"],
         ["tmux-sidebar", "--once", "--bogus"],

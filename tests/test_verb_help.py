@@ -397,6 +397,8 @@ class RoutedVerbsNeedNoInheritedEnv(unittest.TestCase):
             "session": (["demo", "--print"], 0, None),
             "install": (["--check"], None, "requirements:"),
             "show": (["--current"], 3, "no sessionview frame"),
+            # the answer is the host's (a tool name, or "no clipboard tool found", rc 1)
+            "clip": (["which"], None, None),
         }
         self.assertEqual(sorted(cases), sorted(v for v in routed_verbs() if v != "sidebar"))
         for verb, (args, want_rc, want_out) in cases.items():

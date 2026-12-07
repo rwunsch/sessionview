@@ -1,18 +1,31 @@
 #!/bin/sh
 # sessionview-terminal - which terminal should sessionview open in?
 #
-#   sessionview-terminal            one word: iterm | ghostty | terminal
+#   sessionview-terminal            one word: the terminal to open
 #   sessionview-terminal --why      the same word, and how it was chosen
+#
+#   macOS words:  iterm | ghostty | terminal
+#   Linux words:  wt (Windows Terminal, from WSL) | kitty | wezterm |
+#                 gnome-terminal | x-terminal-emulator (Debian's alternative)
 #
 # ONE answer, for the dock applet and anything else that launches a window, so
 # the choice lives in the SAME config cascade as every other setting
 # (sessionview-config: template > ~/.sessionkit/view/settings/view.json > store) instead
 # of a one-word sidecar no `sessionview config dump` can see.
 #
-# Order:
+# Order, on macOS:
 #   1. `terminal` in the config cascade   - the user's stated preference
 #   2. a terminal RUNNING right now       - iTerm, Terminal, Ghostty
 #   3. installed                          - iTerm, else Terminal (always there)
+# Order, on Linux (WSL included):
+#   1. `terminal` in the config cascade   - a Linux word; a macOS one is ignored
+#   2. the terminal this runs IN          - $WT_SESSION (Windows Terminal),
+#                                           $KITTY_WINDOW_ID, $TERM_PROGRAM=WezTerm
+#   3. a terminal RUNNING right now       - kitty, wezterm, gnome-terminal
+#   4. installed                          - wt.exe on WSL, then kitty, wezterm,
+#                                           gnome-terminal, x-terminal-emulator
+#   5. x-terminal-emulator                - the Debian name, as the last word
+# SESSIONVIEW_OS=Darwin|Linux overrides `uname -s` (the suite tests both).
 #
 # Why this exists: after a REBOOT nothing is running, so step 2 is empty and the
 # applet fell through to iTerm - which is not what every user runs. The plain
@@ -31,21 +44,50 @@ case "${1:-}" in
 esac
 SESSIONVIEW_ROOT="${SESSIONVIEW_ROOT:-$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/.." && pwd)}"
 ANSWER=""; WHY=""
+OS="${SESSIONVIEW_OS:-$(uname -s 2>/dev/null)}"
 pick="$("$SESSIONVIEW_ROOT/bin/sessionview-config" get terminal 2>/dev/null || true)"
-case "$pick" in
-  iterm|iTerm|ITERM)          ANSWER=iterm;    WHY="config: terminal=$pick";;
-  ghostty|Ghostty|GHOSTTY)    ANSWER=ghostty;  WHY="config: terminal=$pick";;
-  terminal|Terminal|TERMINAL) ANSWER=terminal; WHY="config: terminal=$pick";;
-  "")                         ;;
-  *)                          WHY="config: terminal=$pick is not a terminal I know, ignored; ";;
-esac
-if [ -z "$ANSWER" ]; then
-  running() { pgrep -x "$1" >/dev/null 2>&1; }
-  if   running iTerm2 || running iTerm;    then ANSWER=iterm;    WHY="${WHY}running: iTerm"
-  elif running Terminal;                   then ANSWER=terminal; WHY="${WHY}running: Terminal"
-  elif running ghostty || running Ghostty; then ANSWER=ghostty;  WHY="${WHY}running: Ghostty"
-  elif [ -d /Applications/iTerm.app ];     then ANSWER=iterm;    WHY="${WHY}installed: iTerm (nothing running)"
-  else                                          ANSWER=terminal; WHY="${WHY}installed: Terminal (the always-present fallback)"
+running() { pgrep -x "$1" >/dev/null 2>&1; }
+has() { command -v "$1" >/dev/null 2>&1; }
+if [ "$OS" = Darwin ]; then
+  case "$pick" in
+    iterm|iTerm|ITERM)          ANSWER=iterm;    WHY="config: terminal=$pick";;
+    ghostty|Ghostty|GHOSTTY)    ANSWER=ghostty;  WHY="config: terminal=$pick";;
+    terminal|Terminal|TERMINAL) ANSWER=terminal; WHY="config: terminal=$pick";;
+    "")                         ;;
+    *)                          WHY="config: terminal=$pick is not a terminal I know, ignored; ";;
+  esac
+  if [ -z "$ANSWER" ]; then
+    if   running iTerm2 || running iTerm;    then ANSWER=iterm;    WHY="${WHY}running: iTerm"
+    elif running Terminal;                   then ANSWER=terminal; WHY="${WHY}running: Terminal"
+    elif running ghostty || running Ghostty; then ANSWER=ghostty;  WHY="${WHY}running: Ghostty"
+    elif [ -d /Applications/iTerm.app ];     then ANSWER=iterm;    WHY="${WHY}installed: iTerm (nothing running)"
+    else                                          ANSWER=terminal; WHY="${WHY}installed: Terminal (the always-present fallback)"
+    fi
+  fi
+else
+  case "$pick" in
+    wt|wt.exe|WT)               ANSWER=wt;                  WHY="config: terminal=$pick";;
+    kitty|Kitty)                ANSWER=kitty;               WHY="config: terminal=$pick";;
+    wezterm|WezTerm)            ANSWER=wezterm;             WHY="config: terminal=$pick";;
+    gnome-terminal)             ANSWER=gnome-terminal;      WHY="config: terminal=$pick";;
+    x-terminal-emulator)        ANSWER=x-terminal-emulator; WHY="config: terminal=$pick";;
+    "")                         ;;
+    *)                          WHY="config: terminal=$pick is not a $OS terminal I know, ignored; ";;
+  esac
+  if [ -z "$ANSWER" ]; then
+    if   [ -n "${WT_SESSION:-}" ] && has wt.exe;      then ANSWER=wt;      WHY="${WHY}in: Windows Terminal (\$WT_SESSION)"
+    elif [ -n "${KITTY_WINDOW_ID:-}" ] && has kitty;  then ANSWER=kitty;   WHY="${WHY}in: kitty (\$KITTY_WINDOW_ID)"
+    elif [ "${TERM_PROGRAM:-}" = WezTerm ] && has wezterm; then ANSWER=wezterm; WHY="${WHY}in: WezTerm (\$TERM_PROGRAM)"
+    elif running kitty && has kitty;                  then ANSWER=kitty;   WHY="${WHY}running: kitty"
+    elif running wezterm-gui && has wezterm;          then ANSWER=wezterm; WHY="${WHY}running: WezTerm"
+    elif running gnome-terminal-server && has gnome-terminal; then ANSWER=gnome-terminal; WHY="${WHY}running: gnome-terminal"
+    elif [ -n "${WSL_DISTRO_NAME:-}" ] && has wt.exe; then ANSWER=wt;      WHY="${WHY}installed: Windows Terminal (WSL, nothing running)"
+    elif has kitty;                                   then ANSWER=kitty;   WHY="${WHY}installed: kitty (nothing running)"
+    elif has wezterm;                                 then ANSWER=wezterm; WHY="${WHY}installed: WezTerm (nothing running)"
+    elif has gnome-terminal;                          then ANSWER=gnome-terminal; WHY="${WHY}installed: gnome-terminal (nothing running)"
+    elif has x-terminal-emulator;                     then ANSWER=x-terminal-emulator; WHY="${WHY}installed: x-terminal-emulator (Debian's alternative)"
+    else ANSWER=x-terminal-emulator; WHY="${WHY}nothing found: x-terminal-emulator, the Debian name (install a terminal, or set terminal)"
+    fi
   fi
 fi
 echo "$ANSWER"

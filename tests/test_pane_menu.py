@@ -42,8 +42,22 @@ def command_of(line, key=OPTION):
     return m.group(1).strip(), m.group(2)
 
 
+#: the same, as tmux 3.2 and 3.3 print it: each { } block is a quoted string
+WRAP_QUOTED = ('if-shell -F -t = "#{==:#{pane_current_command},tmux}" '
+               '"select-pane -t = ; send-keys -M" ')
+
+
+def unquote(text):
+    """A tmux 3.2 quoted argument's inside, unescaped: \\X is X."""
+    return re.sub(r"\\(.)", r"\1", text)
+
+
 def else_branch(cmd):
-    """The else-branch of the wrapper, as list-keys prints it."""
+    """The else-branch of the wrapper, as list-keys prints it: `{ BODY }` from
+    tmux 3.4 on, `"BODY"` (escaped) on 3.2 and 3.3. Either way, BODY as a
+    { } block would hold it."""
+    if cmd.startswith(WRAP_QUOTED + '"') and cmd.endswith('"'):
+        return unquote(cmd[len(WRAP_QUOTED) + 1:-1])
     assert cmd.startswith(WRAP + "{ ") and cmd.endswith(" }"), cmd
     return cmd[len(WRAP) + 2:-2]
 
@@ -138,7 +152,7 @@ class Helper(unittest.TestCase):
         flags, cmd = command_of(self.key())
         self.assertEqual(flags, "")
         self.assertEqual(else_branch(cmd), "send-keys -M")
-        self.assertEqual(cmd, WRAP + "{ send-keys -M }")
+        self.assertIn(cmd, (WRAP + "{ send-keys -M }", WRAP_QUOTED + '"send-keys -M"'))
 
     def test_a_users_own_binding_is_kept(self):
         before = self.user_binding("bind-key -n M-MouseDown3Pane display-message 'mine'")

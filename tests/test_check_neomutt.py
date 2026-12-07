@@ -7,7 +7,7 @@ with exit 0. It once said MISSING and `not ready` (exit 1), and a stranger
 whose install never asked for neomutt read a failed install.
 
 Each case runs the check on a PATH that holds stand-ins for every other
-requirement (tmux 3.7, the suite's Python, `session`, a notmuch that indexes
+requirement (tmux 3.7, past the 3.4 floor, the suite's Python, `session`, a notmuch that indexes
 Type and Project), then /usr/bin and /bin for the shell's own tools. neomutt
 is on that PATH only when a case puts a stand-in there.
 """
@@ -74,11 +74,21 @@ class CheckWithoutNeomutt(unittest.TestCase):
         self.assertEqual(verdict, "WARN", r.stdout)
         self.assertIn("messages tab", text)
         self.assertIn("sessionmail", text)
-        self.assertIn("brew install neomutt", text)
+        # The fix names this machine's package manager (lib/hint.sh): brew on macOS.
+        self.assertIn("brew install neomutt" if sys.platform == "darwin" else "install neomutt", text)
         self.assertNotIn("MISSING", r.stdout)
         self.assertNotIn("not ready", r.stdout)
         self.assertIn("ready: open a NEW terminal", r.stdout)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_the_hint_is_brew_on_a_mac_and_never_brew_on_linux(self):
+        """SESSIONVIEW_OS stands in for uname: brew's hint on a Mac, on any host."""
+        self.env["SESSIONVIEW_OS"] = "Darwin"
+        self.assertIn("brew install neomutt", self.line(self.check(), "neomutt")[1])
+        self.env["SESSIONVIEW_OS"] = "Linux"
+        text = self.line(self.check(), "neomutt")[1]
+        self.assertNotIn("brew", text)
+        self.assertIn("install neomutt", text)
 
     def test_neomutt_with_notmuch_passes(self):
         shim(self.shims, "neomutt", "#!/bin/sh\nprintf 'NeoMutt 20250905\\n+notmuch\\n'\n")
@@ -87,8 +97,9 @@ class CheckWithoutNeomutt(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_a_real_gap_still_fails(self):
-        # The same scratch PATH can fail: without tmux it says MISSING, not ready.
-        os.remove(os.path.join(self.shims, "tmux"))
+        # The same scratch PATH can fail: a tmux below the 3.2 floor says MISSING,
+        # not ready. (Removing the shim is no gap where /usr/bin has a tmux 3.2+.)
+        shim(self.shims, "tmux", "#!/bin/sh\necho 'tmux 3.1'\n")
         r = self.check()
         self.assertEqual(self.line(r, "tmux")[0], "MISSING", r.stdout)
         self.assertEqual(self.line(r, "neomutt")[0], "WARN", r.stdout)
@@ -115,3 +126,4 @@ class CheckWithoutNeomutt(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

@@ -274,7 +274,8 @@ defaults, not fixed. Rules:
 
 What sessionview runs, and what each tool must keep true. Besides these
 it runs `ps` (to place a seat by its pid, and to read its voice and tm
-flags), `pbcopy` (Copy name), and the commands config names: each
+flags), `sessionview clip` (Copy name: pbcopy, wl-copy, xclip, xsel or
+clip.exe), and the commands config names: each
 tab's `command`, `user_mail_command`, `agent_command`.
 
 - **`session list --json [--no-recap] [--no-context]`** — the seats.

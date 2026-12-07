@@ -288,7 +288,9 @@ class Checkout(ProbeEnv):
                 r = self.run_sh([os.path.join(support.REPO, rel), *args])
                 self.assertEqual(r.returncode, 1, r.stdout)
                 self.assertIn(NEEDS, r.stderr)
-                self.assertIn("brew install python@3.14", r.stderr)
+                # The hint is this machine's: brew on macOS, uv (and the package manager) elsewhere.
+                self.assertIn("brew install python@3.14" if sys.platform == "darwin"
+                              else "uv python install 3.14", r.stderr)
 
     def test_no_python_3_11_python_sh_sets_nothing(self):
         script = '. "$1/lib/python.sh"; printf "[%s]" "${SESSIONVIEW_PYTHON:-}"'

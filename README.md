@@ -219,9 +219,9 @@ From a checkout:
 
 That links the tools into `~/.local/bin` (`make install` in the checkout
 does the same) and checks every requirement,
-saying PASS / WARN / MISSING with the fix for each (tmux below 3.7 is
-the one that bites: an older tmux satisfies `brew install tmux`
-silently). It installs nothing else and never edits your shell config.
+saying PASS / WARN / MISSING with the fix for each (tmux 3.4 or newer
+is all of it; 3.2 and 3.3 run it with less and say what, and below 3.2
+is MISSING: see `docs/decisions/tmux-floor.md`). It installs nothing else and never edits your shell config.
 `sessionview-install --check` reports without changing anything. Then,
 in a new terminal: `sessionview`.
 

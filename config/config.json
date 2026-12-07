@@ -171,7 +171,7 @@
   ],
   "_autostart_agent": "ONE key, THREE states: \"ask\" = ask once on open and remember the answer (the SHIPPED value - an installed copy must not spawn an agent on someone's machine unasked, the same rule that ships remotes: []); \"\" = never; a NAME = start that agent in its own window of the inner session. An agent already running is never started a second time.",
   "autostart_agent": "ask",
-  "_terminal": "EMPTY by default: which terminal the dock app opens sessionview in - iterm | ghostty | terminal. Empty means work it out (a terminal already running, else iTerm, else Terminal). Ask `bin/sessionview-terminal --why`. Set it to the terminal you use.",
+  "_terminal": "EMPTY by default: which terminal sessionview opens in - on macOS (the dock app) iterm | ghostty | terminal; on Linux wt (Windows Terminal, from WSL) | kitty | wezterm | gnome-terminal | x-terminal-emulator. Empty means work it out (macOS: a terminal already running, else iTerm, else Terminal; Linux: the one this runs in, else one running, else wt.exe on WSL, else one installed, else x-terminal-emulator). Ask `bin/sessionview-terminal --why`. Set it to the terminal you use.",
   "terminal": "",
   "_fullscreen": "FALSE by default: whether the dock app opens sessionview FULL SCREEN (macOS native full screen, the green button - not zoomed). On Terminal.app this needs Accessibility permission for SessionView.app (System Settings > Privacy & Security > Accessibility); the app says so in a dialog rather than failing quietly. iTerm and Ghostty need no permission.",
   "fullscreen": false,

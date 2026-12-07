@@ -57,7 +57,10 @@ for p in python3.14 python3.13 python3.12 python3.11 python3; do
   "$p" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null && exec "$p" "$0" "$@"
 done
 echo "sessionview: needs Python 3.11 or newer and found none on PATH (macOS ships 3.9)." >&2
-echo "  brew install python@3.14   or   uv python install 3.14" >&2
+case "${SESSIONVIEW_OS:-$(uname -s 2>/dev/null)}" in
+  Darwin) echo "  brew install python@3.14   or   uv python install 3.14" >&2;;
+  *) echo "  uv python install 3.14   (or your package manager's python3.11 or newer)" >&2;;
+esac
 exit 1
 ':'''
 __doc__ = """tmux-sidebar — herdr-style sidebar for tmux.
@@ -3433,7 +3436,11 @@ def _menu_pick(act):
         MENU = None
     elif b == "copy":
         MENU = None
-        subprocess.run(["pbcopy"], input=sess, text=True)
+        # pbcopy on a Mac, wl-copy / xclip / clip.exe on Linux and WSL (bin/sessionview-clip)
+        r = subprocess.run([os.path.join(SESSIONVIEW_ROOT, "bin", "sessionview-clip"), "copy"],
+                           input=sess, text=True, capture_output=True)
+        if r.returncode != 0:
+            note((r.stderr or "no clipboard tool").strip().splitlines()[0], title="copy failed")
     elif b == "keys":
         MENU = None
         help_keys()

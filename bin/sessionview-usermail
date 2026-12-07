@@ -60,7 +60,7 @@ if ! command -v "$FIRST" >/dev/null 2>&1; then
   if [ "$FIRST" = neomutt ] && command -v mutt >/dev/null 2>&1; then
     CMD="mutt${REST:+ $REST}"
   else
-    why="no $FIRST on PATH"; [ "$FIRST" = neomutt ] && why="no neomutt or mutt on PATH - brew install neomutt"
+    why="no $FIRST on PATH"; [ "$FIRST" = neomutt ] && why="no neomutt or mutt on PATH - $(. "$SESSIONVIEW_ROOT/lib/hint.sh"; sv_install neomutt)"
     echo "$ME: $why" >&2
     exit 2
   fi

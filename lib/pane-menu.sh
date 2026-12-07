@@ -18,7 +18,7 @@
 # changed it, and then theirs is kept. A key with no binding sends the click to
 # the pane under the mouse, so its else-branch is `send-keys -M`, which does
 # the same. A second call finds its own wrapper and changes nothing (a second
-# frame on the same server).
+# frame on the same server), in either way list-keys prints it.
 #
 # The separator step. list-keys prints a command SEQUENCE with ` \; ` between
 # its commands. Inside braces that is a literal `;` argument, and the bind
@@ -39,6 +39,10 @@
 SV_FRAME_FORWARD="if-shell -F -t = '#{==:#{pane_current_command},tmux}' { select-pane -t = ; send-keys -M }"
 #: how list-keys prints the start of the wrapper (double quotes)
 SV_FRAME_FORWARD_SHOWN='if-shell -F -t = "#{==:#{pane_current_command},tmux}" { select-pane -t = ; send-keys -M }'
+#: the same, as tmux 3.2 and 3.3 print it: a { } block comes back as a quoted
+#: string, so without this a second call wrapped the wrapper again, and the
+#: binding grew on every frame launch
+SV_FRAME_FORWARD_SHOWN_QUOTED='if-shell -F -t = "#{==:#{pane_current_command},tmux}" "select-pane -t = ; send-keys -M"'
 
 sv_frame_option_forward() {
   _sv_pm_cur="$("${TMUX_BIN:-tmux}" -L "$1" list-keys -T root M-MouseDown3Pane 2>/dev/null)" || _sv_pm_cur=""
@@ -48,7 +52,7 @@ sv_frame_option_forward() {
     | sed -n 's/^bind-key  *\(-r  *\)\{0,1\}-T root  *M-MouseDown3Pane  *//p' \
     | sed 's/ [\\];[\\]; / ;; /g; s/ [\\]; / ; /g')"
   case "$_sv_pm_body" in
-    "$SV_FRAME_FORWARD_SHOWN"*) return 0;;
+    "$SV_FRAME_FORWARD_SHOWN"*|"$SV_FRAME_FORWARD_SHOWN_QUOTED"*) return 0;;
     '') _sv_pm_body="send-keys -M";;
   esac
   # $_sv_pm_r is "-r " or empty, unquoted on purpose

@@ -313,7 +313,15 @@ console() {  # console WNAME DIR -- a shell pane under WNAME's, one row, sized b
   else p="$(tmux split-window -v -d -l 1 -t "$w" -c "$2" -P -F '#{pane_id}')" && [ -n "$p" ] || return 0; fi
   h="if-shell -F '#{P:#{?#{==:#{pane_id},$p},1,}}' { if-shell -F '#{==:#{pane_id},$p}' { resize-pane -t $p -y 20% } { resize-pane -t $p -y 1 } }"
   t set-hook -w -t "$w" window-pane-changed "$h"
-  t set-hook -w -t "$w" window-resized "$h"   # a resize-window collapsed an ACTIVE console to 1 (tmux 3.7c)
+  # a resize-window collapsed an ACTIVE console to 1 (tmux 3.7c). tmux 3.2 and
+  # 3.3 have no window-resized hook ("invalid option"): there the session's
+  # client-resized (a terminal resize) and after-resize-window run the same
+  # check, at index = the console's pane number, so two consoles never share one.
+  if [ "$PRINT" = 1 ]; then t set-hook -w -t "$w" window-resized "$h"
+  elif ! tmux set-hook -w -t "$w" window-resized "$h" 2>/dev/null; then
+    tmux set-hook -t "=$NAME:" "client-resized[${p#%}]" "$h"
+    tmux set-hook -t "=$NAME:" "after-resize-window[${p#%}]" "$h"
+  fi
 }
 applies() {  # applies WHEN -> true when the named predicate holds (fallback: never here, see below)
   case "$1" in

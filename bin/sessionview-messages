@@ -87,7 +87,7 @@ plain() { case "$1" in *[!"$BOXCHARS"]*|.*|-*) return 1;; esac; }
 plain "$NAME" || { echo "sessionview-messages: PROJECT '$NAME' refused: a box name is $BOXRULE" >&2; exit 2; }
 [ -z "$SLUG" ] || plain "$SLUG" || { echo "sessionview-messages: --store '$SLUG' refused: a store slug is $BOXRULE" >&2; exit 2; }
 command -v message >/dev/null 2>&1 || { echo "sessionview-messages: no \`message\` on PATH - sessionmail is not installed (github.com/sessionkit/sessionmail)" >&2; exit 2; }
-command -v neomutt >/dev/null 2>&1 || { echo "sessionview-messages: no neomutt on PATH - brew install neomutt" >&2; exit 2; }
+command -v neomutt >/dev/null 2>&1 || { echo "sessionview-messages: no neomutt on PATH - $(. "$SESSIONVIEW_ROOT/lib/hint.sh"; sv_install neomutt)" >&2; exit 2; }
 BOX="$NAME"; [ -n "$SLUG" ] && BOX="$SLUG/$NAME"
 FOLDER="$(message path "$BOX" 2>&1)" || { echo "sessionview-messages: $FOLDER" >&2; exit 2; }
 case "$FOLDER" in *[\"\`\\\$]*|*[[:cntrl:]]*)
@@ -117,7 +117,7 @@ elif command -v notmuch >/dev/null 2>&1; then
       [ -z "$NMCFG" ] || SIDEBAR="set nm_config_file=\"$NMCFG\""$'\n'"$SIDEBAR";;
     *) SIDEBAR_WHY="$FOLDER is not under notmuch database.path $DB";;
   esac; fi
-else SIDEBAR_WHY="no notmuch on PATH (brew install notmuch)"; fi
+else SIDEBAR_WHY="no notmuch on PATH ($(. "$SESSIONVIEW_ROOT/lib/hint.sh"; sv_install notmuch))"; fi
 . "$SESSIONVIEW_ROOT/lib/state.sh"; STATE="$SESSIONVIEW_STATE/mutt"; mkdir -p -m 700 "$STATE"
 RC="$STATE/${BOX//\//-}.rc"
 # Written IN PLACE (> truncates the same file), never a temp file renamed over
