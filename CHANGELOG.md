@@ -13,6 +13,8 @@ release moves them in here, under the new version.
 
 ## [Unreleased]
 
+- `pinned_agents` also pins a session that has no seat, by its name.
+
 ## [0.4.0] - 2026-11-15
 
 ### Added

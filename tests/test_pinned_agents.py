@@ -64,7 +64,7 @@ class PureSort(unittest.TestCase):
             out = m.order_agents(rows, {pinned!r}, {list(keys)!r},
                                  (lambda a: a["proj"]) if {grouped!r} else None,
                                  {group_order!r})
-            OUT["names"] = [a["agent"] for a in out]
+            OUT["names"] = [a.get("agent") or a.get("name") for a in out]
             OUT["pure"] = json.dumps(rows) == before
         '''
         r = subprocess.run([sys.executable, "-B", "-c", HARNESS, SIDEBAR, textwrap.dedent(body)],
@@ -115,6 +115,12 @@ class PureSort(unittest.TestCase):
         rows = ROWS + [{"agent": "cleo", "status": "busy", "idle_s": 1, "proj": "alpha"}]
         out = self.order(["cleo"], rows=rows)
         self.assertEqual(out[:2], ["cleo", "cleo"])
+
+    def test_a_session_with_no_seat_pins_by_its_name(self):
+        # a session started without a seat has no `agent`; its name pins it
+        rows = ROWS + [{"agent": None, "name": "boss", "status": "idle", "idle_s": 999,
+                        "proj": "beta"}]
+        self.assertEqual(self.order(["boss", "cleo"], rows=rows)[:2], ["boss", "cleo"])
 
     # -- grouped --
 

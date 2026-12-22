@@ -2293,7 +2293,8 @@ def order_agents(ag, pinned=(), keys=None, grp_of=None, group_order=None, within
     keeps every pinned row. A pin orders a row; this function never adds one."""
     pins = pin_rank(pinned)
     def pin(a):
-        return pins.get(a.get("agent"), len(pins))
+        # a session with no seat pins by its name
+        return pins.get(a.get("agent") or a.get("name"), len(pins))
     out = sorted(ag, key=lambda a: (pin(a),) + sort_key(a, keys))
     if grp_of is not None:
         order = group_order or {}
@@ -2355,7 +2356,7 @@ def scope_filter(ag, scope, p2s, cur_sess, pinned=(), store_sessions=None, no_st
         keep = lambda a: bool(sess(a)) and (store is None or sess(a) not in store)
     else:                            # all, the "all" no-store option, or an unknown word
         keep = lambda a: True
-    return [a for a in ag if a.get("agent") in pins or keep(a)]
+    return [a for a in ag if (a.get("agent") or a.get("name")) in pins or keep(a)]
 
 def rollup(states):
     return min(states, key=lambda s: RANK.get(s, 9)) if states else None
