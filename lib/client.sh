@@ -36,7 +36,13 @@ sv_own_client() {
   _sv_info="$(tmux -S "$_sv_sock" display-message -p -t "$TMUX_PANE" "#{pane_tty}$_sv_tab#{window_id}$_sv_tab#{session_name}" 2>/dev/null)" || _sv_info=""
   _sv_ptty="${_sv_info%%"$_sv_tab"*}"; _sv_rest="${_sv_info#*"$_sv_tab"}"
   _sv_wid="${_sv_rest%%"$_sv_tab"*}"; _sv_name="${_sv_rest#*"$_sv_tab"}"
-  if [ -z "$_sv_info" ] || [ "$_sv_ptty" != "$_sv_own" ]; then
+  if command -v sv_pane_holds >/dev/null 2>&1; then
+    # native Windows (lib/psmux.sh): no tty name to match; the same proof by ancestry
+    _sv_pp="$(tmux display-message -p -t "$TMUX_PANE" '#{pane_pid}' 2>/dev/null)" || _sv_pp=""
+    if [ -z "$_sv_info" ] || [ -z "$_sv_pp" ] || ! sv_pane_holds "$_sv_pp"; then
+      SV_REFUSAL="not this pane's process: pane $TMUX_PANE (pid ${_sv_pp:-?}) is not an ancestor of this shell"; return 1
+    fi
+  elif [ -z "$_sv_info" ] || [ "$_sv_ptty" != "$_sv_own" ]; then
     SV_REFUSAL="not this pane's terminal: $_sv_own is not the tty of pane $TMUX_PANE"; return 1
   fi
   # every session that holds this pane's window, then the clients on those

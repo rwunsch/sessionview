@@ -92,7 +92,7 @@ def forced_copy(dst):
     return dst
 
 
-SIDEBAR_IMPORT = "import json, os, re, select, shlex, shutil, signal, subprocess, sys, termios, threading, time, tomllib, tty, unicodedata"
+SIDEBAR_IMPORT = "import json, os, re, select, shlex, shutil, signal, subprocess, sys, threading, time, tomllib, unicodedata"
 
 
 def held_copy(dst, hold):

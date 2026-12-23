@@ -24,6 +24,7 @@
 # so quitting mutt leaves a prompt in ~.
 set -u
 SESSIONVIEW_ROOT="${SESSIONVIEW_ROOT:-$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/.." && pwd)}"
+if [ -r "$SESSIONVIEW_ROOT/lib/psmux.sh" ]; then . "$SESSIONVIEW_ROOT/lib/psmux.sh"; fi   # native Windows: psmux has no `-L default`
 ME=sessionview-usermail
 # The usage, to the marker: on stdout for -h, on stderr for a refusal.
 usage_text() { sed -n '/^# (end of usage)$/q;/^[^#]/q;2,$p' "$0" | sed 's/^# \{0,1\}//'; }

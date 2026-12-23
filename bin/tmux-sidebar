@@ -166,7 +166,116 @@ Behaviour:
     still cannot fit, the last row says "+N more" instead of silently
     dropping them.
 """
-import json, os, re, select, shlex, shutil, signal, subprocess, sys, termios, threading, time, tomllib, tty, unicodedata
+import json, os, re, select, shlex, shutil, signal, subprocess, sys, threading, time, tomllib, unicodedata
+
+# ---- the terminal: raw keys, waiting for input, reading it ----------------------
+# POSIX: termios cbreak, select on the tty, SIGWINCH through a wakeup pipe, as
+# always. Native Windows (psmux) has no termios, tty, SIGWINCH or select on a
+# console: there the console is put in VT input mode (keys and mouse reports
+# arrive as the same escape sequences), msvcrt is polled, and a resize is a
+# change of os.get_terminal_size seen by that poll.
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    import ctypes, msvcrt
+    from ctypes import wintypes
+else:
+    import termios, tty
+
+_ENABLE_VT_INPUT = 0x0200          # ENABLE_VIRTUAL_TERMINAL_INPUT
+_KEEP_INPUT_FLAGS = 0x0080         # ENABLE_EXTENDED_FLAGS (so quick edit stays as it is)
+
+
+def _console_in():
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetStdHandle.restype = wintypes.HANDLE
+    return k32, k32.GetStdHandle(-10)               # STD_INPUT_HANDLE
+
+
+def term_enter(fd):
+    """Raw keys on (cbreak): the state term_leave puts back."""
+    if not WINDOWS:
+        old = termios.tcgetattr(fd)
+        tty.setcbreak(fd)
+        return old
+    k32, h = _console_in()
+    mode = wintypes.DWORD()
+    if not k32.GetConsoleMode(h, ctypes.byref(mode)):
+        return None
+    # no line input, no echo, no Ctrl+C processing; VT input on
+    k32.SetConsoleMode(h, (mode.value & ~0x0007) | _ENABLE_VT_INPUT | _KEEP_INPUT_FLAGS)
+    return mode.value
+
+
+def term_leave(fd, old):
+    if not WINDOWS:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        return
+    if old is not None:
+        k32, h = _console_in()
+        k32.SetConsoleMode(h, old)
+
+
+def term_wait(fd, timeout, wake=None):
+    """Wait up to TIMEOUT seconds: -> "key" (input waits), "wake" (WAKE, the
+    resize pipe, is readable, or on Windows the window's size changed), or None."""
+    if not WINDOWS:
+        r, _, _ = select.select([fd] + ([wake] if wake is not None else []), [], [], timeout)
+        if wake is not None and wake in r:
+            return "wake"
+        return "key" if fd in r else None
+    end = time.monotonic() + timeout
+    size = _term_size()
+    while True:
+        if msvcrt.kbhit():
+            return "key"
+        if wake is not None and _term_size() != size:
+            return "wake"
+        if time.monotonic() >= end:
+            return None
+        time.sleep(0.02)
+
+
+def term_read(fd):
+    """What was typed, as text: up to 64 bytes on POSIX, all that waits on Windows."""
+    if not WINDOWS:
+        return os.read(fd, 64).decode(errors="ignore")
+    out = []
+    while msvcrt.kbhit() and len(out) < 256:
+        out.append(msvcrt.getwch())
+    return "".join(out)
+
+
+def _bash():
+    """The bash for sessionview's own scripts: "bash" on POSIX; on Windows Git
+    Bash (never System32's, which is WSL's), as sessionplatform.shell finds it."""
+    if not WINDOWS:
+        return "bash"
+    try:
+        from sessionplatform.shell import bash
+        return bash()
+    except Exception:
+        pass
+    git = shutil.which("git")
+    for root in ([os.path.dirname(os.path.dirname(git)), os.path.dirname(os.path.dirname(os.path.dirname(git)))] if git else []) + \
+            [os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Git")]:
+        cand = os.path.join(root, "bin", "bash.exe")
+        if os.path.isfile(cand):
+            return cand
+    return "bash"
+
+
+def tool(name):
+    """The start of a command that runs sessionview's bin/NAME: the script itself
+    on POSIX; on Windows, which cannot start a script, Git Bash and the script."""
+    path = os.path.join(SESSIONVIEW_ROOT, "bin", name)
+    return [_bash(), path] if WINDOWS else [path]
+
+
+def _term_size():
+    try:
+        return tuple(os.get_terminal_size())
+    except OSError:
+        return None
 
 # ---- where sessionview lives (its own lean repo: a working reference
 # implementation) ---------------------------------------------------------------
@@ -407,7 +516,7 @@ CFG_WARN = ""
 def load_config():
     global CFG_ERROR, CFG_WARN
     try:
-        r = subprocess.run([os.path.join(SESSIONVIEW_ROOT, "bin", "sessionview-config"), "dump"],
+        r = subprocess.run([*tool("sessionview-config"), "dump"],
                            capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError(r.stderr.strip() or f"exit {r.returncode}")
@@ -1153,7 +1262,7 @@ def open_store(name):
         booted = True
         _STORES.clear()                                  # its `live` just changed
     sess, _ = store_session(rec)
-    cmd = [os.path.join(SESSIONVIEW_ROOT, "bin", "sessionview-session"), sess, "--store-view", name,
+    cmd = [*tool("sessionview-session"), sess, "--store-view", name,
            "--socket", SOCK]
     if rec.get("path"):
         cmd += ["--store", os.path.realpath(rec["path"])]
@@ -1190,7 +1299,7 @@ def user_mail_open(val):
     on its own server, so the view follows (jump's `xsession`). A refusal
     (no command, no binary, server down) is a note, and nothing moves."""
     sock, name = val
-    r = subprocess.run([os.path.join(SESSIONVIEW_ROOT, "bin", "sessionview-usermail"),
+    r = subprocess.run([*tool("sessionview-usermail"),
                         "--socket", sock, "--session", name], capture_output=True, text=True)
     if r.returncode != 0:
         why = (r.stderr or r.stdout or "").strip().splitlines()
@@ -1350,7 +1459,7 @@ def projects_recent():
 def project_cmd(name):
     """The sessionview-session line that makes (or keeps) NAME's session on
     the viewed server and store."""
-    cmd = [os.path.join(SESSIONVIEW_ROOT, "bin", "sessionview-session"), name, "--socket", SOCK]
+    cmd = [*tool("sessionview-session"), name, "--socket", SOCK]
     # code_nvim is sessionview-session's to decide (the cascade: built-in > host >
     # store > project); passing --nvim from here would make the host layer
     # beat a project's own .sessionview.
@@ -1490,7 +1599,7 @@ def session_cmd(sess, *flags):
     """sessionview-session for SESS on the viewed server and store, with the
     repo the session's own pane is in as the hint - so a session made by hand
     (never through the picker) still gets its repo tabs offered."""
-    cmd = [os.path.join(SESSIONVIEW_ROOT, "bin", "sessionview-session"), sess, "--socket", SOCK]
+    cmd = [*tool("sessionview-session"), sess, "--socket", SOCK]
     store = viewed_store().get("path") or ""
     if store:
         cmd += ["--store", os.path.realpath(store)]
@@ -1550,7 +1659,7 @@ def is_pinned(w, pins):
 
 def window_pins():
     """(the merged `window_pins` dict, the file that set it)."""
-    out = sh([CFG_BIN, "get", "window_pins", "--json", "--where"]).rstrip("\n")
+    out = sh([*tool("sessionview-config"), "get", "window_pins", "--json", "--where"]).rstrip("\n")
     val, _, src = out.rpartition("\t")
     try:
         d = json.loads(val or "{}")
@@ -1560,7 +1669,7 @@ def window_pins():
 
 def config_windows():
     """(the merged `windows` list, the file that set it)."""
-    out = sh([CFG_BIN, "get", "windows", "--json", "--where"]).rstrip("\n")
+    out = sh([*tool("sessionview-config"), "get", "windows", "--json", "--where"]).rstrip("\n")
     val, _, src = out.rpartition("\t")
     try:
         lst = json.loads(val or "[]")
@@ -1569,12 +1678,12 @@ def config_windows():
     return (lst if isinstance(lst, list) else []), src
 
 def set_home_config(key, value, src):
-    home = sh([CFG_BIN, "path"]).strip()
+    home = sh([*tool("sessionview-config"), "path"]).strip()
     tpl = os.path.join(SESSIONVIEW_ROOT, "config", "config.json")
     if src and os.path.realpath(src) not in (os.path.realpath(home), os.path.realpath(tpl)):
         note(f"{key} is set by {src.replace(os.path.expanduser('~'), '~')} - pin it there", title="not saved")
         return False
-    r = subprocess.run([CFG_BIN, "set", key, json.dumps(value), "--json"], capture_output=True, text=True)
+    r = subprocess.run([*tool("sessionview-config"), "set", key, json.dumps(value), "--json"], capture_output=True, text=True)
     if r.returncode != 0:
         why = (r.stderr or r.stdout or "").strip().splitlines()
         note(why[0] if why else f"rc {r.returncode}", title="not saved")
@@ -1594,7 +1703,7 @@ def pin_window(name):
 def pin_agent(name):
     if name == "-":
         return note("a plain claude has no name to pin")
-    out = sh([CFG_BIN, "get", "pinned_agents", "--json", "--where"]).rstrip("\n")
+    out = sh([*tool("sessionview-config"), "get", "pinned_agents", "--json", "--where"]).rstrip("\n")
     val, _, src = out.rpartition("\t")
     try:
         cur = [n for n in json.loads(val or "[]") if isinstance(n, str)]
@@ -1610,7 +1719,7 @@ def set_autostart(name):
     still wins inside that project (sessionview-autostart reads it)."""
     if name == "-":
         return note("a plain claude has no name to start on open")
-    out = sh([CFG_BIN, "get", "autostart_agent", "--where"]).rstrip("\n")
+    out = sh([*tool("sessionview-config"), "get", "autostart_agent", "--where"]).rstrip("\n")
     val, _, src = out.rpartition("\t")
     new = "" if val == name else name
     if set_home_config("autostart_agent", new, src):
@@ -1666,7 +1775,7 @@ def start_agent(sess, name):
     name = name.strip()
     if not name or not sess:
         return
-    r = subprocess.run([os.path.join(SESSIONVIEW_ROOT, "bin", "sessionview-autostart"),
+    r = subprocess.run([*tool("sessionview-autostart"),
                         "--start", name, SOCK, sess], capture_output=True, text=True)
     if r.returncode != 0:
         why = (r.stderr or r.stdout or "").strip().splitlines()
@@ -1844,9 +1953,8 @@ def pick_main(kind, sess):
         WIDTH = cols
     open_picker(kind, sess)
     fd = sys.stdin.fileno()
-    old = termios.tcgetattr(fd)
+    old = term_enter(fd)
     try:
-        tty.setcbreak(fd)
         sys.stdout.write("\033[?1000h\033[?1006h\033[?25l"); sys.stdout.flush()
         while PICKER is not None:
             try:
@@ -1860,9 +1968,9 @@ def pick_main(kind, sess):
                 lines.append(row(text, selected))
             render_picker(put, 0, h)
             draw(lines)
-            if not select.select([fd], [], [], REFRESH)[0]:
+            if term_wait(fd, REFRESH) is None:
                 continue                 # nothing typed: draw again, so egg counts fill in
-            buf = os.read(fd, 64).decode(errors="ignore")
+            buf = term_read(fd)
             for m in MOUSE_RE.finditer(buf):
                 btn, y, k = int(m.group(1)), int(m.group(3)), m.group(4)
                 t = targets.get(y - 1)
@@ -1875,7 +1983,7 @@ def pick_main(kind, sess):
                 picker_keys(keys)
     finally:
         sys.stdout.write("\033[?1006l\033[?1000l\033[?25h" + RESET); sys.stdout.flush()
-        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        term_leave(fd, old)
 
 # ---- remotes: one ssh per host per remote_refresh, in a thread -------------------
 REMOTE = {}                       # host -> {"agents", "sessions", "p2s", "p2w", "ok", "err", "t"}
@@ -2890,7 +2998,7 @@ def toggle_width():
         FOCUS["pin"] = not FOCUS["pin"]
         return
     CFG["fit"] = "fixed" if mode == "narrow" else "narrow"
-    subprocess.run([os.path.join(SESSIONVIEW_ROOT, "bin", "sessionview-config"),
+    subprocess.run([*tool("sessionview-config"),
                     "set", "fit", CFG["fit"]], capture_output=True)
 
 def pad_to(lines, targets, height):
@@ -3437,7 +3545,7 @@ def _menu_pick(act):
     elif b == "copy":
         MENU = None
         # pbcopy on a Mac, wl-copy / xclip / clip.exe on Linux and WSL (bin/sessionview-clip)
-        r = subprocess.run([os.path.join(SESSIONVIEW_ROOT, "bin", "sessionview-clip"), "copy"],
+        r = subprocess.run([*tool("sessionview-clip"), "copy"],
                            input=sess, text=True, capture_output=True)
         if r.returncode != 0:
             note((r.stderr or "no clipboard tool").strip().splitlines()[0], title="copy failed")
@@ -3446,7 +3554,7 @@ def _menu_pick(act):
         help_keys()
     elif b == "config":
         MENU = None
-        path = sh([os.path.join(SESSIONVIEW_ROOT, "bin", "sessionview-config"), "path"]).strip()
+        path = sh([*tool("sessionview-config"), "path"]).strip()
         editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "nvim"
         if not path:
             note("sessionview-config path: no home file", title="failed")
@@ -3590,7 +3698,7 @@ def mail(addr, text):
     # environment, so bin/sessionview-send sets it to the human at the
     # keyboard (bin/sessionview-from: $SESSIONVIEW_FROM, config mail_from,
     # ..., $USER) and unsets EMAIL / TM_AGENT_ADDRESS, which would outrank it.
-    return subprocess.run([os.path.join(SESSIONVIEW_ROOT, "bin", "sessionview-send"),
+    return subprocess.run([*tool("sessionview-send"),
                            addr, "-s", subject, "-f", path],
                           capture_output=True, text=True)
 
@@ -3904,9 +4012,9 @@ def fit():
         CFG["width"] = have                                    # the drag is the wish
         if str(CFG.get("fit", "fixed")) in ("auto", "narrow", "focus"):
             CFG["fit"] = "fixed"
-            subprocess.run([os.path.join(SESSIONVIEW_ROOT, "bin", "sessionview-config"),
+            subprocess.run([*tool("sessionview-config"),
                             "set", "fit", "fixed"], capture_output=True)
-        subprocess.run([os.path.join(SESSIONVIEW_ROOT, "bin", "sessionview-config"),
+        subprocess.run([*tool("sessionview-config"),
                         "set", "width", str(have)], capture_output=True)
         want = have
     else:
@@ -3957,9 +4065,8 @@ def main():
     for host in CFG.get("remotes", []):
         threading.Thread(target=remote_loop, args=(host,), daemon=True).start()
     fd = sys.stdin.fileno()
-    old = termios.tcgetattr(fd)
+    old = term_enter(fd)
     try:
-        tty.setcbreak(fd)
         # ?1004h: FOCUS events. A click in the main section never reaches this
         # pane, but it moves focus there, and tmux (focus-events on, set by the
         # frame) then sends ESC [ O here: the menu closes on it, so a click
@@ -3968,27 +4075,33 @@ def main():
         # A resize must redraw NOW. PEP 475 makes select() retry across a
         # signal instead of returning, so the handler alone is not enough:
         # the wakeup fd is what actually breaks the wait.
-        rfd, wfd = os.pipe()
-        os.set_blocking(wfd, False)
-        os.set_blocking(rfd, False)
-        signal.set_wakeup_fd(wfd)
-        signal.signal(signal.SIGWINCH, lambda *_: None)
+        # Windows has no SIGWINCH: term_wait sees the size change itself, and
+        # WAKE is only a marker there (no pipe, no wakeup fd).
+        rfd = "size" if WINDOWS else None
+        if not WINDOWS:
+            rfd, wfd = os.pipe()
+            os.set_blocking(wfd, False)
+            os.set_blocking(rfd, False)
+            signal.set_wakeup_fd(wfd)
+            signal.signal(signal.SIGWINCH, lambda *_: None)
         # SIGHUP = the same clean reload as `q` (exit 0 -> the supervisor runs
         # us again): `kill -HUP $(pgrep -f scripts/tmux-sidebar)` after an edit,
         # so a live sidebar picks it up without a keypress.
-        signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))
+        if not WINDOWS:
+            signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))
         lines, targets = render(); draw(lines); buf = ""
         while True:
-            r, _, _ = select.select([fd, rfd], [], [], REFRESH)
-            if rfd in r:
-                try:
-                    os.read(rfd, 256)
-                except BlockingIOError:
-                    pass
+            got = term_wait(fd, REFRESH, wake=rfd)
+            if got == "wake":
+                if not WINDOWS:
+                    try:
+                        os.read(rfd, 256)
+                    except BlockingIOError:
+                        pass
                 lines, targets = render(); draw(lines); continue
-            if not r:
+            if got is None:
                 lines, targets = render(); draw(lines); continue
-            buf += os.read(fd, 64).decode(errors="ignore")
+            buf += term_read(fd)
             t_in = time.monotonic()
             keys_in = MOUSE_RE.sub("", buf).replace("\x1b[O", "").replace("\x1b[I", "")
             INPUT[0] = f"key {keys_in!r}" if keys_in else ""
@@ -4125,7 +4238,7 @@ def main():
     finally:
         tab_clear()                                 # no tab-bar glyph outlives us
         sys.stdout.write("\033[?1004l\033[?1006l\033[?1000l\033[?25h" + RESET); sys.stdout.flush()
-        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        term_leave(fd, old)
 
 def _excepthook(t, v, tb):
     import traceback

@@ -23,6 +23,7 @@
 # click (SESSIONVIEW_FRAME).
 set -u
 SESSIONVIEW_ROOT="${SESSIONVIEW_ROOT:-$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/.." && pwd)}"
+if [ -r "$SESSIONVIEW_ROOT/lib/psmux.sh" ]; then . "$SESSIONVIEW_ROOT/lib/psmux.sh"; fi   # native Windows: psmux has no `-L default`
 FRAME_SOCK="${SESSIONVIEW_FRAME_SOCK:-sessionview-frame}"
 SESSION="main"; SOCK="default"; WIDTH=""; GIVEN=""
 usage() { sed -n '/^# (end of usage)$/q;/^[^#]/q;2,$p' "$0" | sed 's/^# \{0,1\}//'; }
