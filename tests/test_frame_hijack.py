@@ -239,6 +239,7 @@ class HijackCase(unittest.TestCase):
 
 class FrameHijack(HijackCase):
 
+    @support.needs_host
     def test_a_caller_in_a_session_with_no_client_touches_no_client(self):
         # the reported shape: two terminals, the caller's pane in a
         # third session nobody is looking at, B used last
@@ -250,6 +251,7 @@ class FrameHijack(HijackCase):
         self.assertEqual(rc, 2, err)
         self.assertIn("no terminal is attached to this session", err)
 
+    @support.needs_host
     def test_a_caller_in_a_session_open_in_two_terminals_touches_neither(self):
         a = self.client("A")
         b = self.client("A")
@@ -259,6 +261,7 @@ class FrameHijack(HijackCase):
         self.assertEqual(rc, 2, err)
         self.assertIn("more than one terminal", err)
 
+    @support.needs_host
     def test_a_caller_whose_window_is_in_a_session_group_touches_neither(self):
         # G is grouped with A: the caller's window is in both, a shows A, b
         # shows G and was used last. tmux names G for the pane, and G has
@@ -272,6 +275,7 @@ class FrameHijack(HijackCase):
         self.assertEqual(rc, 2, err)
         self.assertIn("more than one terminal", err)
 
+    @support.needs_host
     def test_a_caller_whose_window_is_linked_into_another_session_touches_neither(self):
         self.session("L")
         a, b = self.client("A"), self.client("L")
@@ -285,6 +289,7 @@ class FrameHijack(HijackCase):
         self.assertEqual(rc, 2, err)
         self.assertIn("more than one terminal", err)
 
+    @support.needs_host
     def test_a_caller_with_no_tty_and_an_inherited_tmux_touches_nothing(self):
         self.session("B")
         self.session("C")
@@ -303,6 +308,7 @@ class FrameHijack(HijackCase):
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("not a terminal", r.stderr)
 
+    @support.needs_host
     def test_a_genuine_caller_hands_over_its_own_terminal_and_no_other(self):
         # the human path survives: the caller's tty is its pane's and one
         # client shows its session - that client becomes the frame, B (used
@@ -344,6 +350,7 @@ class UnknownWord(HijackCase):
         self.assertIn(f"no command or session named '{self.WORD}'", first)
         self.assertEqual(usage, h.stdout)
 
+    @support.needs_host
     def test_an_unknown_word_inside_tmux_is_checked_on_that_server(self):
         self.session("C")
         a = self.client("A")
@@ -358,6 +365,7 @@ class UnknownWord(HijackCase):
         self.assertFalse(os.path.exists(self.socket_path("default")), "a default server was started")
         self.assertEqual(r.returncode, 2, r.stderr)
 
+    @support.needs_host
     def test_an_existing_session_gets_past_the_gate(self):
         # past the word gate, the frame's own rules apply: here, no tty
         r = self.run_no_tty([SV, "A", "--sock", self.pt.sock])
@@ -365,6 +373,7 @@ class UnknownWord(HijackCase):
         self.assertNotIn("no command or session named", r.stderr)
         self.assertIn("not a terminal", r.stderr)
 
+    @support.needs_host
     def test_an_existing_session_inside_tmux_gets_past_the_gate(self):
         self.session("C")
         r = self.run_no_tty([SV, "A"], inside="C")
@@ -372,6 +381,7 @@ class UnknownWord(HijackCase):
         self.assertIn("not a terminal", r.stderr)
 
 
+@support.needs_host
 class ToggleHijack(HijackCase):
     """sessionview-sidebar-toggle with no --tty finds "this client"'s frame and
     breaks its sidebar pane out. The front door's `sidebar-toggle` route
@@ -432,6 +442,7 @@ class ToggleHijack(HijackCase):
         self.assertEqual(self.hidden_windows(), ["sidebar-hidden"])
 
 
+@support.needs_host
 class PopupClient(HijackCase):
     """tmux-sidebar's popup (prefix H) has no pane: its client is the ONE
     client on $TMUX's session, never the most recently active one."""

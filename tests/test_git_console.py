@@ -1,8 +1,9 @@
 """bin/sessionview-session: the git tab's CONSOLE (SV-90).
 
 What it is: a console at the bottom of the git tab, a
-pane under lazygit, CWD the repo root, minimised by default; focus expands it
-to 20%, unfocus minimises it to one line. Config, not code: a `console: true`
+pane under lazygit, CWD the repo root, minimised by default; focus grows it
+to console_height (20 lines by default) and never shrinks it, unfocus
+minimises it to one line. Config, not code: a `console: true`
 on a `windows` entry (the shipped `git` entry carries it) splits a shell pane
 under the tab's own and sizes it with hooks on THAT window only.
 
@@ -15,6 +16,7 @@ The test never runs a real lazygit and still sees the command go into pane 0.
 """
 import json
 import os
+import shutil
 import subprocess
 import time
 import unittest
@@ -115,11 +117,9 @@ class ConsoleBase(unittest.TestCase):
     def console_height(self, target="=alpha:git"):
         return self.panes(target)[1]["height"]
 
-    def assert_twenty_percent(self, target="=alpha:git"):
-        want = self.window_height(target) * 0.20
-        ok = self.settle(lambda: abs(self.console_height(target) - want) <= 1)
-        self.assertTrue(ok, f"console {self.console_height(target)} rows, want 20% of "
-                            f"{self.window_height(target)} = {want:.1f} (+/-1)")
+    def assert_rows(self, want, target="=alpha:git"):
+        ok = self.settle(lambda: self.console_height(target) == want)
+        self.assertTrue(ok, f"console {self.console_height(target)} rows, want {want}")
 
     def assert_one_row(self, target="=alpha:git"):
         ok = self.settle(lambda: self.console_height(target) == 1)
@@ -129,6 +129,7 @@ class ConsoleBase(unittest.TestCase):
 class Build(ConsoleBase):
     """Success criterion 1: two panes, lazygit on top and active, the console a 1-row shell in the repo."""
 
+    @support.needs_host
     def test_two_panes_lazygit_on_top_console_in_repo(self):
         self.build()
         p = self.panes()
@@ -156,8 +157,10 @@ class Build(ConsoleBase):
                 self.assertEqual(len(self.panes(f"=alpha:{n}")), 1, n)
 
 
+@support.needs_host
 class Sizing(ConsoleBase):
-    """Success criterion 2: 20% on select, 1 row on select back, 20% again after a resize."""
+    """20 lines on select (console_height's default), 1 row on select back, and a
+    select never makes the console smaller; a resize sets an active one to the target."""
 
     def setUp(self):
         super().setUp()
@@ -168,21 +171,37 @@ class Sizing(ConsoleBase):
 
     def test_select_console_then_back(self):
         self.tm("select-pane", "-t", self.con)
-        self.assert_twenty_percent()
+        self.assert_rows(20)
         self.assertTrue(self.panes()[1]["active"])
         self.tm("select-pane", "-t", "=alpha:git.0")
         self.assert_one_row()
         self.tm("select-pane", "-t", self.con)  # and again: the hook is not one-shot
-        self.assert_twenty_percent()
+        self.assert_rows(20)
 
-    def test_resize_with_console_active_keeps_twenty_percent(self):
+    def test_resize_with_console_active_keeps_the_target(self):
         self.tm("select-pane", "-t", self.con)
-        self.assert_twenty_percent()
+        self.assert_rows(20)
         for rows in ("30", "60"):
             self.tm("resize-window", "-t", "=alpha:git", "-y", rows)
             self.assertTrue(self.settle(lambda: abs(self.window_height() - int(rows)) <= 1),
                             f"window is {self.window_height()} rows, asked {rows}")
-            self.assert_twenty_percent()
+            self.assert_rows(20)
+
+    def test_a_click_never_shrinks_a_dragged_console(self):
+        # dragged taller while lazygit has focus, then clicked into: it keeps its height
+        self.tm("resize-pane", "-t", self.con, "-y", "30")
+        self.assert_rows(30)
+        self.tm("select-pane", "-t", self.con)
+        time.sleep(0.3)
+        self.assert_rows(30)
+
+    def test_a_resize_sets_an_active_console_to_the_target(self):
+        # a resize SETS it (grow-only would ratchet: tmux hands a growing window's rows to the panes)
+        self.tm("select-pane", "-t", self.con)
+        self.assert_rows(20)
+        self.tm("resize-pane", "-t", self.con, "-y", "30")
+        self.tm("resize-window", "-t", "=alpha:git", "-x", "90")   # a sidebar toggle, say
+        self.assert_rows(20)
 
     def test_resize_with_lazygit_active_keeps_one_row(self):
         self.tm("resize-window", "-t", "=alpha:git", "-y", "60")
@@ -219,6 +238,7 @@ class Sizing(ConsoleBase):
         self.assertTrue(self.pt.alive())
 
 
+@support.needs_host
 class Scope(ConsoleBase):
     """Success criterion 3: window hooks on the git window only; nothing global."""
 
@@ -240,6 +260,7 @@ class Scope(ConsoleBase):
         self.assertEqual(self.hooks("-t", "=alpha"), [], "a session hook")
 
 
+@support.needs_host
 class WindowFlag(ConsoleBase):
     """Success criterion 4: `--window git` into an existing session gives the same tab."""
 
@@ -255,7 +276,7 @@ class WindowFlag(ConsoleBase):
         self.assertEqual(self.hooks("-w", "-t", "=alpha:first"), [])
         self.tm("resize-window", "-t", "=alpha:git", "-y", "50")
         self.tm("select-pane", "-t", p[1]["id"])
-        self.assert_twenty_percent()
+        self.assert_rows(20)
 
     def test_window_without_console_is_one_pane(self):
         self.tm("new-session", "-d", "-s", "alpha", "-n", "first", "-c", self.repo)
@@ -267,6 +288,7 @@ class WindowFlag(ConsoleBase):
 class NoConsole(ConsoleBase):
     """Success criterion 5: an entry without `console` builds exactly as before."""
 
+    @support.needs_host
     def test_git_without_console_is_one_pane_no_hooks(self):
         rows = self.template_windows()
         for w in rows:
@@ -276,6 +298,7 @@ class NoConsole(ConsoleBase):
         self.assertEqual(len(self.panes()), 1)
         self.assertEqual(self.hooks("-w", "-t", "=alpha:git"), [])
 
+    @support.needs_host
     def test_console_on_another_entry(self):
         """Config, not code: the name `git` is not special; `console` on `repo` gives repo one."""
         rows = self.template_windows()
@@ -340,6 +363,7 @@ class ConfigColumn(ConsoleBase):
         self.assertTrue(all(line.split("\t")[7] == "false" for line in r.stdout.splitlines()))
 
 
+@support.needs_host
 class StoreAdd(ConsoleBase):
     """The store view's add path builds configured windows too: a `console` entry gets its pane there."""
 
@@ -363,3 +387,203 @@ class StoreAdd(ConsoleBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@support.needs_host
+class Height(ConsoleBase):
+    """console_height: N lines or N% of the window; a bad value says so and uses 20."""
+
+    def built(self, value):
+        self.home_config(windows=self.template_windows(), console_height=value)
+        r = self.build()
+        self.tm("resize-window", "-t", "=alpha:git", "-x", "100", "-y", "50")
+        self.assert_one_row()
+        self.tm("select-pane", "-t", self.panes()[1]["id"])
+        return r
+
+    def test_lines(self):
+        self.built("12")
+        self.assert_rows(12)
+
+    def test_percent_of_the_window(self):
+        self.built("67%")
+        self.assert_rows(33)                    # 67% of 50, as tmux's own -y 67% rounds
+
+    def test_a_bad_value_is_named_and_twenty_is_used(self):
+        for bad in ("huge", "1", "500", "95%", "5%", "12.5"):
+            with self.subTest(bad=bad):
+                self.tm("kill-server") if self.pt.sessions() else None
+                r = self.built(bad)
+                self.assertIn(f"console_height {bad}", r.stderr)
+                self.assertIn(self.env["SESSIONVIEW_CONFIG"], r.stderr)    # names the file
+                self.assert_rows(20)
+
+
+@support.needs_host
+class Rehook(ConsoleBase):
+    """`sessionview console rehook`: open consoles take the current rule; --dry-run changes nothing."""
+    OLD = ("if-shell -F '#{{P:#{{?#{{==:#{{pane_id}},{p}}},1,}}}}' {{ if-shell -F '#{{==:#{{pane_id}},{p}}}' "
+           "{{ resize-pane -t {p} -y 20% }} {{ resize-pane -t {p} -y 1 }} }}")
+
+    def setUp(self):
+        super().setUp()
+        self.build()
+        self.tm("resize-window", "-t", "=alpha:git", "-x", "100", "-y", "50")
+        self.con = self.panes()[1]["id"]
+        for hook in ("window-pane-changed", "window-resized"):     # a session built before this change
+            self.tm("set-hook", "-w", "-t", "=alpha:git", hook, self.OLD.format(p=self.con))
+
+    def rehook(self, *extra):
+        r = support.run("sessionview-console", "rehook", "--socket", self.pt.sock, *extra, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_dry_run_lists_and_changes_nothing(self):
+        before = self.hooks("-w", "-t", "=alpha:git")
+        out = self.rehook("--dry-run")
+        self.assertIn(f"would rehook alpha:", out)
+        self.assertIn(f"(console {self.con})", out)
+        self.assertEqual(out.count("would rehook"), 1, out)          # the git tab only
+        self.assertEqual(self.hooks("-w", "-t", "=alpha:git"), before)
+
+    def test_rehook_sets_the_current_rule(self):
+        out = self.rehook()
+        self.assertIn(f"rehooked alpha:", out)
+        hooks = self.hooks("-w", "-t", "=alpha:git")
+        self.assertEqual(len(hooks), 2, hooks)
+        for h in hooks:
+            self.assertNotIn("20%", h)
+        focus = [h for h in hooks if h.startswith("window-pane-changed")]
+        self.assertIn("#{e|<:#{pane_height},#{?#{@sv_fit},#{@sv_fit},20}}", focus[0])   # grows only
+        self.tm("resize-pane", "-t", self.con, "-y", "30")            # and it behaves: a click keeps 30
+        self.tm("select-pane", "-t", self.con)
+        time.sleep(0.3)
+        self.assert_rows(30)
+
+    def test_a_closed_console_is_left_alone(self):
+        self.tm("kill-pane", "-t", self.con)
+        out = self.rehook()
+        self.assertIn("no console", out)
+        self.assertEqual(sum("20%" in h for h in self.hooks("-w", "-t", "=alpha:git")), 2)
+
+    def test_no_server_is_not_an_error(self):
+        self.tm("kill-server")
+        self.assertIn("no tmux server", self.rehook())
+
+
+BASH = shutil.which("bash", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+
+
+def bash_44(path):
+    if not path:
+        return False
+    r = subprocess.run([path, "-c", "echo $(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] ))"],
+                       capture_output=True, text=True)
+    return r.returncode == 0 and r.stdout.strip().isdigit() and int(r.stdout) >= 404
+
+
+@support.needs_host
+@unittest.skipUnless(bash_44(BASH), "SKIPPED: the fit needs bash 4.4+ (PS0); none found (brew install bash)")
+class Fit(ConsoleBase):
+    """The per-command fit: after each command the console
+    sizes to that command, growing or shrinking, capped at two-thirds of the window
+    (or console_height when taller); refocus snaps back to the last fit."""
+    PROFILE = "PS1='$ '\nexport PATH=/sv-login-marker:$PATH\nalias svx='echo login'\n"
+
+    def setUp(self):
+        super().setUp()
+        self.env["SHELL"] = BASH                 # the server's default-shell: bash 4.4+
+        with open(os.path.join(self.home, ".bash_profile"), "w") as f:
+            f.write(self.PROFILE)
+
+    def start(self, **config):
+        if config:
+            self.home_config(windows=self.template_windows(), **config)
+        self.build()
+        self.tm("resize-window", "-t", "=alpha:git", "-x", "100", "-y", "50")
+        self.con = self.panes()[1]["id"]
+        self.tm("select-pane", "-t", self.con)
+        self.assertTrue(self.settle(lambda: "$" in self.tm("capture-pane", "-p", "-t", self.con), timeout=5),
+                        "the console's prompt never came")
+
+    def run_in_console(self, cmd):
+        self.tm("send-keys", "-t", self.con, cmd, "Enter")
+
+    def test_the_console_starts_on_the_fit(self):
+        self.start()
+        start = self.tm("display-message", "-p", "-t", self.con, "#{pane_start_command}")
+        self.assertIn("console.bash", start)
+
+    def test_a_command_grows_it_to_fit(self):
+        self.start()
+        self.assert_rows(20)
+        self.run_in_console("seq 30")
+        self.assert_rows(32)                     # its command line, 30 lines, the new prompt
+        top = self.tm("capture-pane", "-p", "-t", self.con).splitlines()[0]
+        self.assertEqual(top, "$ seq 30")
+
+    def test_a_small_command_shrinks_it(self):
+        self.start()
+        self.run_in_console("seq 30")
+        self.assert_rows(32)
+        self.run_in_console("true")
+        self.assert_rows(2)                      # just that command: its line and the prompt
+
+    def test_capped_at_two_thirds(self):
+        self.start()
+        self.run_in_console("seq 100")
+        self.assert_rows(33)                     # 2/3 of 50
+
+    def test_console_height_above_the_cap_is_the_cap(self):
+        self.start(console_height="80%")
+        self.run_in_console("true")              # off the focus height first, so 40 is the fit's
+        self.assert_rows(2)
+        self.run_in_console("seq 100")
+        self.assert_rows(40)                     # 80% of 50, not pulled down to 33
+
+    def test_refocus_snaps_back_to_the_last_fit(self):
+        self.start()
+        self.run_in_console("seq 5")
+        self.assert_rows(7)
+        self.tm("select-pane", "-t", "=alpha:git.0")
+        self.assert_one_row()
+        self.tm("select-pane", "-t", self.con)
+        self.assert_rows(7)
+
+    def test_a_two_line_prompt_counts_both_its_rows(self):
+        with open(os.path.join(self.home, ".bash_profile"), "w") as f:
+            f.write("PS1='top\\n$ '\n")              # the \n escape, as a profile writes it
+        self.start()
+        self.run_in_console("seq 5")
+        self.assert_rows(9)                      # the old prompt's 2 rows, 5 lines, the new prompt's 2
+        top = self.tm("capture-pane", "-p", "-t", self.con).splitlines()[:2]
+        self.assertEqual(top, ["top", "$ seq 5"])   # the command line is not cut off
+
+    def test_a_prompt_command_after_the_fit_still_reads_the_status(self):
+        self.start()
+        rc = os.path.join(self.home, "rc.txt")
+        # the fit is prepended, so this runs after it, as a prompt that colours by $? does;
+        # += appends to a string PROMPT_COMMAND and to an array's first entry alike
+        self.run_in_console("PROMPT_COMMAND+=';echo \"rc=$?\" >> ~/rc.txt'")
+        self.run_in_console("false")
+
+        def lines():
+            if not os.path.exists(rc):
+                return []
+            with open(rc) as f:
+                return f.read().splitlines()
+        self.assertTrue(self.settle(lambda: len(lines()) >= 2, timeout=5), "the prompt command never wrote twice")
+        self.assertEqual(lines(), ["rc=0", "rc=1"])
+
+    def test_same_startup_as_a_login_pane(self):
+        self.start()
+        probe = 'printf "%s|%s|%s\\n" "$PATH" "$(alias svx)" "$PS1" > ~/{}.txt'
+        self.run_in_console(probe.format("console"))
+        # the repo tab: a plain login shell, made by the same run (so the same environment)
+        self.assertTrue(self.settle(lambda: "$" in self.tm("capture-pane", "-p", "-t", "=alpha:repo"), timeout=5))
+        self.tm("send-keys", "-t", "=alpha:repo", probe.format("login"), "Enter")
+        files = [os.path.join(self.home, f"{n}.txt") for n in ("console", "login")]
+        self.assertTrue(self.settle(lambda: all(os.path.exists(f) and os.path.getsize(f) for f in files), timeout=5))
+        con, login = (open(f).read() for f in files)
+        self.assertIn("/sv-login-marker", con)
+        self.assertEqual(con, login)

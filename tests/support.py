@@ -40,6 +40,23 @@ KEEP = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR")
 TMUX_SKIP = "SKIPPED: needs tmux, which is not on PATH (a prerequisite: brew install tmux)"
 
 
+def needs_host(obj):
+    """A test or TestCase class that needs the host: a pty, a tmux server that opens one,
+    the real ssh, a sibling repo or a model cache. Skipped when HERMETIC=1 (the worker fence)."""
+    return unittest.skipIf(os.environ.get("HERMETIC") == "1", "needs_host: HERMETIC=1")(obj)
+
+
+def needs_localhost(obj):
+    """A test or TestCase class that binds or connects a TCP port on 127.0.0.1.
+    Skipped when HERMETIC=1 (the worker fence)."""
+    return unittest.skipIf(os.environ.get("HERMETIC") == "1", "needs_localhost: HERMETIC=1")(obj)
+
+#: The skip reason when git has no `egg tags` verb: the egg badge asks
+#: `git egg tags`, so a test of its count needs a git that carries it.
+GIT_EGG_SKIP = ("SKIPPED: needs `git egg tags`, which the git on PATH lacks "
+                "(put a bin/ that carries git-egg first on PATH)")
+
+
 @contextlib.contextmanager
 def scratch_env(**extra):
     """Yield (env, home): a child environment whose HOME is a new empty
@@ -51,6 +68,8 @@ def scratch_env(**extra):
         env = {k: os.environ[k] for k in KEEP if k in os.environ}
         env["HOME"] = home
         env["SESSIONVIEW_PYTHON"] = sys.executable
+        # No test reads the host's realm sockets (sessionview panes).
+        env["SESSIONVIEW_REALM_DIR"] = os.path.join(home, "no-realms")
         env.update(extra)
         yield env, home
 
@@ -123,6 +142,22 @@ def require_tmux():
         raise unittest.SkipTest(TMUX_SKIP)
 
 
+def have_git_egg():
+    """True when `git egg tags` runs from this PATH."""
+    try:
+        r = subprocess.run(["git", "egg", "tags", "-h"], capture_output=True, text=True,
+                           env={k: os.environ[k] for k in KEEP if k in os.environ})
+    except OSError:
+        return False
+    return r.returncode == 0
+
+
+def require_git_egg():
+    """Skip the running test, loudly naming git egg, when it is not on PATH."""
+    if not have_git_egg():
+        raise unittest.SkipTest(GIT_EGG_SKIP)
+
+
 class PrivateTmux:
     """A private tmux server: `sock` (the -L name), `tmpdir` (its TMUX_TMPDIR),
     `env(base)` (a child env pointed at it), `tmux(*args)` (run one command
@@ -164,12 +199,35 @@ class PrivateTmux:
         return out
 
 
+def short_tmp(prefix, tail="s" * 24):
+    """A fresh dir short enough for a unix socket (100 bytes with `tail`),
+    measured as given and where its links lead, the longer: tmux binds
+    the resolved path, a test's own socket the path as given.
+
+    Tries $SESSIONVIEW_TEST_SHORT_DIR, then /tmp, then the temp dir."""
+    cands = [os.environ.get("SESSIONVIEW_TEST_SHORT_DIR"), "/tmp", tempfile.gettempdir()]
+    for base in cands:
+        if not base:
+            continue
+        try:
+            os.makedirs(base, exist_ok=True)
+            d = tempfile.mkdtemp(prefix=prefix, dir=base)
+        except OSError:
+            continue
+        longest = max(d, os.path.realpath(d), key=lambda p: len(os.fsencode(p)))
+        if len(os.fsencode(os.path.join(longest, tail))) <= 100:
+            return d
+        os.rmdir(d)
+    raise RuntimeError("no short temp dir fits the 100-byte socket limit: "
+                       "set SESSIONVIEW_TEST_SHORT_DIR to a short writable folder")
+
+
 @contextlib.contextmanager
 def private_tmux(tag):
     """Yield a PrivateTmux on a fresh scratch TMUX_TMPDIR; kill its server
     and remove the dir afterwards. The dir is short on purpose: a unix socket
     path is capped at ~104 bytes and macOS's $TMPDIR alone is ~50."""
-    d = tempfile.mkdtemp(prefix="svt-", dir="/tmp" if os.path.isdir("/tmp") else None)
+    d = short_tmp("svt-")
     t = PrivateTmux(tag, d)
     try:
         yield t

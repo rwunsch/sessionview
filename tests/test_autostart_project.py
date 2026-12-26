@@ -10,6 +10,7 @@ import uuid
 from tests import support
 
 
+@support.needs_host
 @unittest.skipUnless(support.have_tmux(), support.TMUX_SKIP)
 class AutostartProjectLayer(unittest.TestCase):
     def status(self, home_choice, project_choice):

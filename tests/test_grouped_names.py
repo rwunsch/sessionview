@@ -227,6 +227,7 @@ class GroupedOrder(unittest.TestCase):
         self.assertEqual(got["names"], ["g+super", "zed", "amy"])
 
 
+@support.needs_host
 class Render(unittest.TestCase):
     """`tmux-sidebar --once` on a private socket: the drawn agent rows.
 

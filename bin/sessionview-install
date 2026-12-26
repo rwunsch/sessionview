@@ -210,6 +210,18 @@ warn_foreign() { say WARN "$1 -> $2 - not this checkout's, so an install refuses
   *":$BIN:"*) say PASS "$BIN is on PATH";;
   *) say WARN "$BIN is not on PATH - add to your shell rc:  export PATH=\"$BIN:\$PATH\""; ;;
 esac
+# Open consoles (the git tab's shell under lazygit) keep the size hooks their
+# session was built with. An install sets them again from lib/console.sh, so
+# a changed rule reaches the tabs already open; --check (and a packaged
+# install, which only checks) lists them and changes nothing. Only the server
+# this runs inside ($TMUX): outside tmux it names the command and touches no
+# server, so a test or a script never reaches someone's live screen.
+if [ -z "${TMUX:-}" ]; then
+  echo "console: not inside tmux, so no open console was rehooked; from a tmux pane: sessionview console rehook"
+elif command -v tmux >/dev/null 2>&1; then
+  if [ -n "$CHECK" ] || [ -n "$PACKAGED" ]; then "$SESSIONVIEW_ROOT/bin/sessionview-console" rehook --dry-run
+  else "$SESSIONVIEW_ROOT/bin/sessionview-console" rehook; fi | sed 's/^/console: /'
+fi
 echo
 if [ "$rc" -eq 0 ]; then
   echo "ready: open a NEW terminal and run  sessionview"

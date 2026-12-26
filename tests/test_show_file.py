@@ -44,6 +44,7 @@ NVIM_WAIT = 30    # the whole wait for a pane's Neovim to answer
 NVIM_TRY = 5      # one ask; a slower one is "not yet", never an error
 
 
+@support.needs_host
 class ShowCase(unittest.TestCase):
     def setUp(self):
         support.require_tmux()

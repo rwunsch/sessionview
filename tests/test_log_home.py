@@ -324,6 +324,7 @@ class ShellRule(Home):
         self.assertFalse(os.path.exists(self.new), "the child wrote the default log")
 
 
+@support.needs_host
 class FrameHop(HijackCase):
     """The frame re-runs itself across `detach-client -E`, which runs with
     the CLIENT's environment. A log the user gave the frame survives the hop,

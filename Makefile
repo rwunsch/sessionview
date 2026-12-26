@@ -93,7 +93,7 @@ changelog:  ## print [Unreleased] as the next release will write it, changelog.d
 	@python3 scripts/release.py --preview
 
 # Push the branch by name, then the ONE release tag by its full refname. Never a
-# push of all tags: that sends every local tag (fallback/*, export/*, ready/*).
+# push of all tags: that sends every local tag (fallback/*, export/*, egg/*).
 # The version is pyproject.toml's, read the way scripts/release.py reads it (a
 # read, which never locks). A detached HEAD, an unreadable version or a missing
 # tag is refused before anything is pushed, the branch included.

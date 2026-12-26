@@ -76,6 +76,7 @@ HARNESS = textwrap.dedent('''
 ''')
 
 
+@support.needs_host
 class RemoteKill(unittest.TestCase):
 
     W, H = 100, 30

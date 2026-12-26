@@ -212,6 +212,7 @@ class Rollup(_Pure):
         self.assertEqual(got["r"], "idle")
 
 
+@support.needs_host
 class Render(unittest.TestCase):
     """render_base() itself, on a private tmux: the project rows it draws and
     the tab glyphs it writes. The pure tests above call seat_word() by hand;
@@ -261,9 +262,9 @@ class Render(unittest.TestCase):
         remote = {
             "agents": [row(*self.REMOTE[n], agent="r" + n, name="r" + n, idle_s=60,
                            tmux_pane=f"%r{i}") for i, n in enumerate(names)],
-            "sessions": [[n, "1", "0"] for n in names],
-            "p2s": {f"%r{i}": n for i, n in enumerate(names)},
-            "p2w": {f"%r{i}": "w" for i, n in enumerate(names)},
+            "sessions": [["default", n, "1", "0"] for n in names],
+            "p2s": {f"default:%r{i}": n for i, n in enumerate(names)},
+            "p2w": {f"default:%r{i}": "w" for i, n in enumerate(names)},
             "ok": True, "err": ""}
         return pure(self.env, f"""
             import time

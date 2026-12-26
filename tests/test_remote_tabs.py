@@ -21,13 +21,15 @@ under a scratch TMUX_TMPDIR). A `tmux` shim on PATH maps the sidebar's
 `-L default` to the private local socket; an `ssh` shim drops the options
 and the host and runs the remote command locally, against a second private
 server that plays the remote host. A `session` shim answers `session list`.
+The remote host can run more servers than its default one: there `-L NAME`
+is one more private socket, and the remote `session list` reads a seats file
+(tests/test_remote_servers.py).
 """
 import json
 import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import textwrap
 import unittest
 
@@ -38,9 +40,10 @@ SIDEBAR = os.path.join(support.BIN, "tmux-sidebar")
 HOST = "devbox"
 
 # The sidebar module, loaded as the suite loads it elsewhere, then one act:
-# click HOST SESSION PANE (a remote seat row's jump), attach HOST SESSION
-# (remote_attach, as a remote session row's click), poll HOST (one
-# fetch_remote). It prints what the act left behind: the note, the poll.
+# click HOST SESSION PANE [SERVER] (a remote seat row's jump), attach HOST
+# SESSION [SERVER] (a remote session row's click), poll HOST [N] (N polls,
+# one by default), seatclick HOST NAME (a poll, then a click on the seat row
+# it drew). It prints what the act left behind: the note, the poll, the seats.
 HARNESS = textwrap.dedent('''
     import importlib.machinery, importlib.util, json, sys
     loader = importlib.machinery.SourceFileLoader("sidebar", sys.argv[1])
@@ -48,23 +51,35 @@ HARNESS = textwrap.dedent('''
     m = importlib.util.module_from_spec(spec)
     loader.exec_module(m)
     act, host = sys.argv[2], sys.argv[3]
+    m.CFG["remote_connect"] = "auto"
     if act == "click":
-        m.jump(("ragent", {"_host": host, "_session": sys.argv[4], "tmux_pane": sys.argv[5]}))
+        seat = {"_host": host, "_session": sys.argv[4], "tmux_pane": sys.argv[5]}
+        m.jump(("ragent", dict(seat, _server=sys.argv[6]) if len(sys.argv) > 6 else seat))
     elif act == "attach":
-        m.remote_attach(host, sys.argv[4])
+        m.jump(("rsession", (host, *sys.argv[4:6])))
     elif act == "poll":
-        m.CFG["remote_connect"] = "auto"
+        for _ in range(int(sys.argv[4]) if len(sys.argv) > 4 else 1):
+            m.fetch_remote(host)
+    elif act == "seatclick":
         m.fetch_remote(host)
+        R = m.REMOTE[host]
+        m.jump(("rpane", next(m.remote_seat(host, R, a) for a in R["agents"] if a.get("name") == sys.argv[4])))
     R = m.REMOTE.get(host) or {}
-    print(json.dumps({"prompt": m.PROMPT, "ok": R.get("ok"), "sessions": R.get("sessions")}))
+    seats = [[x.get("name"), x["_server"], x.get("tmux_pane"), x["_session"]]
+             for x in (m.remote_seat(host, R, a) for a in R.get("agents") or [])]
+    print(json.dumps({"prompt": m.PROMPT, "ok": R.get("ok"), "sessions": R.get("sessions"), "seats": seats}))
 ''')
 
 TMUX_SHIM = '''#!/bin/sh
 # tmux for the suite: every call lands on a PRIVATE server. The remote side
-# (SV_SHIM_REMOTE set by the ssh shim) is its own socket; locally `-L default`
-# and a bare call both mean the private local socket.
+# (SV_SHIM_REMOTE set by the ssh shim) is its own socket, and `-L NAME` there
+# one more of its own; locally `-L default` and a bare call both mean the
+# private local socket.
 real={real}
-if [ -n "${{SV_SHIM_REMOTE:-}}" ]; then exec "$real" -L {rsock} "$@"; fi
+if [ -n "${{SV_SHIM_REMOTE:-}}" ]; then
+    if [ "${{1:-}}" = "-L" ]; then s=$2; shift 2; exec "$real" -L {rsock}-"$s" "$@"; fi
+    exec "$real" -L {rsock} "$@"
+fi
 if [ "${{1:-}}" = "-L" ]; then
     s=$2; shift 2
     [ "$s" = default ] && s={lsock}
@@ -101,22 +116,28 @@ exec sh -c "$*"
 '''
 
 SESSION_SHIM = '''#!/bin/sh
-# session for the suite: no seats anywhere.
-echo '[]'
+# session for the suite: no seats here; on the remote side, the seats file.
+if [ -n "${{SV_SHIM_REMOTE:-}}" ] && [ -e {seats} ]; then cat {seats}; else echo '[]'; fi
 '''
 
 
 class RemoteTabs(unittest.TestCase):
     """A local and a 'remote' private tmux server, and the three shims."""
 
+    #: The named servers a class's tests start beside the remote's default
+    #: one. Each binds `rsock-NAME`, so the longest is in short_tmp's tail.
+    SERVERS: tuple[str, ...] = ()
+
     def setUp(self):
         support.require_tmux()
         self.real_tmux = shutil.which("tmux")
-        # Short: a unix socket path is capped at ~104 bytes.
-        self.tmpdir = tempfile.mkdtemp(prefix="svt-", dir="/tmp" if os.path.isdir("/tmp") else None)
-        self.addCleanup(shutil.rmtree, self.tmpdir, True)
         self.lsock = f"sv-test-rtl-{os.getpid()}"
         self.rsock = f"sv-test-rtr-{os.getpid()}"
+        # Short: a unix socket path is capped at ~104 bytes, and tmux puts
+        # each socket at TMUX_TMPDIR/tmux-UID/NAME.
+        longest = max(("-" + s for s in self.SERVERS), key=len, default="")
+        self.tmpdir = support.short_tmp("svt-", tail=os.path.join(f"tmux-{os.getuid()}", self.rsock + longest))
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
         for s in (self.lsock, self.rsock):
             self.addCleanup(self.kill, s)
         self.shims = os.path.join(self.tmpdir, "bin")
@@ -124,10 +145,11 @@ class RemoteTabs(unittest.TestCase):
         self.log = os.path.join(self.tmpdir, "ssh.log")
         self.down = os.path.join(self.tmpdir, "DOWN")
         self.empty = os.path.join(self.tmpdir, "EMPTY")
+        self.seatsfile = os.path.join(self.tmpdir, "seats.json")
         q = lambda p: "'" + p + "'"
         self.shim("tmux", TMUX_SHIM.format(real=q(self.real_tmux), lsock=self.lsock, rsock=self.rsock))
         self.shim("ssh", SSH_SHIM.format(log=q(self.log), down=q(self.down), empty=q(self.empty)))
-        self.shim("session", SESSION_SHIM)
+        self.shim("session", SESSION_SHIM.format(seats=q(self.seatsfile)))
         ctx = support.scratch_env()
         self.env, _ = ctx.__enter__()
         self.addCleanup(ctx.__exit__, None, None, None)
@@ -172,19 +194,46 @@ class RemoteTabs(unittest.TestCase):
             return None
         return dict(l.split("\t") for l in r.stdout.splitlines())
 
-    def remote(self, *sessions):
-        """The 'remote host': SESSIONS on its private server, with
-        detach-on-destroy off, as the real hosts run."""
-        first, *rest = sessions
-        self.tmux(self.rsock, "new-session", "-d", "-s", first, "-x", "80", "-y", "20")
-        self.tmux(self.rsock, "set", "-g", "detach-on-destroy", "off")
-        for s in rest:
-            self.tmux(self.rsock, "new-session", "-d", "-s", s, "-x", "80", "-y", "20")
+    def rserver(self, server=""):
+        """The private socket that plays the remote host's SERVER (its
+        default one when unnamed), killed when the test ends."""
+        if server and server not in self.SERVERS:
+            raise AssertionError(f"server {server!r} is not in {type(self).__name__}.SERVERS, "
+                                 "so short_tmp's tail does not count its socket")
+        sock = self.rsock + ("-" + server if server else "")
+        if server:
+            self.addCleanup(self.kill, sock)
+        return sock
 
-    def clients(self):
+    def remote(self, *sessions, server=""):
+        """The 'remote host': SESSIONS on its private server (or on its
+        server SERVER), with detach-on-destroy off, as the real hosts run."""
+        sock = self.rserver(server)
+        first, *rest = sessions
+        self.tmux(sock, "new-session", "-d", "-s", first, "-x", "80", "-y", "20")
+        self.tmux(sock, "set", "-g", "detach-on-destroy", "off")
+        for s in rest:
+            self.tmux(sock, "new-session", "-d", "-s", s, "-x", "80", "-y", "20")
+
+    def clients(self, server=""):
         """[session] of every client attached to the remote server."""
-        r = self.tmux(self.rsock, "list-clients", "-F", "#{client_session}")
+        r = self.tmux(self.rserver(server), "list-clients", "-F", "#{client_session}")
         return sorted(r.stdout.splitlines()) if r.returncode == 0 else []
+
+    def seats(self, *seats):
+        """What the remote host's `session list --json` answers."""
+        with open(self.seatsfile, "w") as f:
+            json.dump(list(seats), f)
+
+    def pane(self, session, server=""):
+        """The pane id of SESSION's pane on the remote server."""
+        return self.tmux(self.rserver(server), "display-message", "-p", "-t", f"={session}:", "#{pane_id}").stdout.strip()
+
+    def windows(self):
+        """[(name, @sessionview_remote_ended)] of the local host session, in order."""
+        r = self.tmux(self.lsock, "list-windows", "-t", "=" + HOST, "-F",
+                      "#{window_name}\t#{@sessionview_remote_ended}")
+        return [tuple(l.split("\t")) for l in r.stdout.splitlines()] if r.returncode == 0 else []
 
 
 class EmptySessionClick(RemoteTabs):
@@ -204,6 +253,7 @@ class EmptySessionClick(RemoteTabs):
         self.assertIn(HOST, p["label"])
         self.assertIn("%9", p["label"])
 
+    @support.needs_host
     def test_click_with_no_session_leaves_open_tabs_alone(self):
         """With the host session already open, the refusal neither adds a tab
         nor selects one."""
@@ -217,6 +267,7 @@ class EmptySessionClick(RemoteTabs):
         self.assertEqual(len(self.ssh_calls()), calls, self.ssh_calls()[calls:])
         self.assertEqual(out["prompt"]["kind"], "note")
 
+    @support.needs_host
     def test_click_with_a_session_still_attaches(self):
         self.remote("alpha")
         out = self.sidebar("click", HOST, "alpha", "")
@@ -225,6 +276,7 @@ class EmptySessionClick(RemoteTabs):
         self.assertTrue(wait_for(lambda: self.clients() == ["alpha"]), self.clients())
 
 
+@support.needs_host
 class EndedSessionTab(RemoteTabs):
     """A tab whose remote session ended is flagged on the next clean poll."""
 

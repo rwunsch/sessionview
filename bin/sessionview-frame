@@ -171,7 +171,10 @@ case "$COLS:$WIDTH" in
   *[!0-9:]*|:*|*:) ;;
   *) if [ "$WIDTH" -gt $((COLS - 2)) ]; then SEED_PANE=$((COLS - 2)); fi;;
 esac
-SIDE="$(o new-session -d -P -F '#{pane_id}' -s "$F" -x "$COLS" -y "$ROWS" -e "SESSIONVIEW_PIN=$PIN" -e "SESSIONVIEW_PYTHON=${SESSIONVIEW_PYTHON:-}" -e "SESSIONVIEW_FRAME=$SESSIONVIEW_FRAME" -e "SESSIONVIEW_VIEW_SOCK=$SOCK" \
+# The window is named: unnamed, tmux names it from the command below and
+# stops at its first double quote, which leaves a lone backslash, and with
+# automatic-rename off (a common setting) that name stays.
+SIDE="$(o new-session -d -P -F '#{pane_id}' -s "$F" -n sessionview -x "$COLS" -y "$ROWS" -e "SESSIONVIEW_PIN=$PIN" -e "SESSIONVIEW_PYTHON=${SESSIONVIEW_PYTHON:-}" -e "SESSIONVIEW_FRAME=$SESSIONVIEW_FRAME" -e "SESSIONVIEW_VIEW_SOCK=$SOCK" \
   -e "SESSIONVIEW_FIT_SEED=$COLS $SEED_PANE" \
   "exec \"$SESSIONVIEW_ROOT/bin/sessionview\" sidebar")"
 o set -t "$F" status off

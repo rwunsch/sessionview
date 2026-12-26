@@ -124,10 +124,11 @@ class FrameOpen:
         self.base = tempfile.mkdtemp(prefix="sv-test-fw-")
         self.home = os.path.join(self.base, "home")
         os.mkdir(self.home)
-        # short: a unix socket path is capped at ~104 bytes (macOS)
-        self.tmpdir = tempfile.mkdtemp(prefix="svt-", dir="/tmp" if os.path.isdir("/tmp") else None)
         tag = f"{os.getpid()}-{next(_seq)}"
         self.frame_sock, self.inner_sock = f"sv-test-fw-frame-{tag}", f"sv-test-fw-inner-{tag}"
+        # short: a unix socket path is capped at ~104 bytes (macOS), and tmux
+        # puts each socket at TMUX_TMPDIR/tmux-UID/NAME
+        self.tmpdir = support.short_tmp("svt-", tail=os.path.join(f"tmux-{os.getuid()}", self.frame_sock))
         # A new user's PATH: tmux and this Python, no session tools.
         sysbin = os.path.join(self.base, "bin")
         os.mkdir(sysbin)
@@ -265,6 +266,7 @@ class FrameOpen:
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
 
+@support.needs_host
 @unittest.skipUnless(support.have_tmux(), support.TMUX_SKIP)
 class FirstOpenWidth(unittest.TestCase):
     def open(self, root):

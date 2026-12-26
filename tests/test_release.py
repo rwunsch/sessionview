@@ -23,7 +23,7 @@ refused with the tree as found.
 
 The push is narrow: release.py prints, and `make push` runs, the branch by name
 and then the ONE release tag by its full refname, never `--tags` (which sends
-every local tag: fallback/*, export/*, ready/*). PushAdvice and MakeTargets pin
+every local tag: fallback/*, export/*, egg/*). PushAdvice and MakeTargets pin
 that, and `make release` and `make changelog` running python3, not a
 re-locking `uv run`. The make recipes are read as text, never run.
 """

@@ -108,6 +108,7 @@ class Server(unittest.TestCase):
             time.sleep(0.1)
 
 
+@support.needs_host
 class Bindings(Server):
     """T1: what sourcing the conf binds, read back with list-keys."""
 
@@ -189,6 +190,7 @@ class Bindings(Server):
         self.assertEqual((self.keys(self.ref, PLAIN), self.keys(self.ref, OPTION)), before)
 
 
+@support.needs_host
 class Condition(Server):
     """T2: the plain key's condition, read back from list-keys, evaluated per
     pane with display -p. 1 = the click goes to the program, 0 = the menu."""
@@ -242,6 +244,7 @@ class Condition(Server):
                 self.assertEqual(self.forwards(p), want)
 
 
+@support.needs_host
 class Clicks(Server):
     """T3: real clicks, two levels: a terminal server whose pane runs a tmux
     client attached to the inner server, which sourced the conf."""

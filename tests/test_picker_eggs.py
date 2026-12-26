@@ -220,6 +220,7 @@ class Counter(PickerBase):
         return path
 
     def test_counts_in_a_thread_then_answers_from_the_cache(self):
+        support.require_git_egg()
         path = self.repo()
         out = self.harness(f'''
             import time

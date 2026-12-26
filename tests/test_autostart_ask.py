@@ -52,6 +52,7 @@ def wait_for(pred, timeout):
         time.sleep(0.05)
 
 
+@support.needs_host
 @unittest.skipUnless(support.have_tmux(), support.TMUX_SKIP)
 class FirstRunQuestion(unittest.TestCase):
     def start(self, names, raw=None):

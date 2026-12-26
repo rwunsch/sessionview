@@ -27,6 +27,7 @@ def server_key(socket_path):
     return r.stdout.split()[0]
 
 
+@support.needs_host
 class NvimSockPerServer(unittest.TestCase):
     def fmt(self, pt, fmt):
         r = pt.tmux("display-message", "-p", "-t", "=probe:", fmt)

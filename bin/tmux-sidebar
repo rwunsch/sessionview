@@ -478,8 +478,11 @@ def paint(text, selected):
 WIDTH = int(CFG["width"])
 REFRESH = float(CFG["refresh"])
 GLYPH = {"busy": fg("#f9e2af") + "◐" + NOFG, "idle": fg("#a6e3a1") + "●" + NOFG,
-         "blocked": fg("#f38ba8") + "■" + NOFG, "waiting": fg("#f38ba8") + "■" + NOFG}
-RANK = {"blocked": 0, "waiting": 0, "busy": 1, "idle": 2}
+         "blocked": fg("#f38ba8") + "■" + NOFG, "waiting": fg("#f38ba8") + "■" + NOFG,
+         "up": fg("#fab387") + "▲" + NOFG, "finished": fg("#94e2d5") + "✓" + NOFG,
+         "settled": fg("#89b4fa") + "◆" + NOFG, "parked": fg("#fab387") + "◇" + NOFG}
+RANK = {"blocked": 0, "waiting": 0, "up": 0, "busy": 1, "idle": 2, "parked": 2,
+        "finished": 3, "settled": 3}
 # A seat's condition, in the sidebar's words: blocked, waiting, busy or idle.
 # Every glyph, sort and rollup asks seat_word(); nothing else reads `status`
 # for that. `state` is the session tools' word (busy | idle with children |
@@ -490,6 +493,10 @@ RANK = {"blocked": 0, "waiting": 0, "busy": 1, "idle": 2}
 # at its prompt whenever a background shell lives (a listener left running is
 # one), so most idle seats say `shell`: that is idle.
 ATTENTION = ("blocked", "waiting")
+# The hand: a seat's own word for where its work stands (`hand` in each
+# `session list --json` row). It shows only for a seat that would be idle:
+# a prompt (blocked, waiting) and busy win over any hand.
+HAND_WORDS = ("up", "finished", "settled", "parked")
 STATE_WORD = {"busy": "busy", "idle": "idle", "idle with children": "idle"}
 STATUS_WORD = {"busy": "busy", "idle": "idle", "shell": "idle"}
 
@@ -498,16 +505,22 @@ def seat_word(a):
     if status in ATTENTION:
         return status
     state = a.get("state")
-    if state:
-        return STATE_WORD.get(state, state)
-    return STATUS_WORD.get(status, status)
+    word = STATE_WORD.get(state, state) if state else STATUS_WORD.get(status, status)
+    if word == "idle":
+        hand = a.get("hand")
+        if isinstance(hand, str) and hand in HAND_WORDS:
+            return hand
+    return word
 
 def seat_hidden(a, hide):
     """True when HIDE, the user's `hide` list, names seat A: by its word, as
     the sidebar draws it (idle, busy, waiting, blocked), or by its raw status,
     so a list written before the words (`shell`) hides exactly what it hid.
     Local and remote rows both ask this, so they cannot disagree."""
-    return seat_word(a) in hide or a.get("status") in hide
+    word = seat_word(a)
+    if word in hide or a.get("status") in hide:
+        return True
+    return "idle" in hide and word in ("finished", "settled", "parked")
 
 MOUSE_RE = re.compile(r"\x1b\[<(\d+);(\d+);(\d+)([mM])")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -798,17 +811,29 @@ def git_where(path):
     return val
 
 _READY = {}
+_READY_LOGGED = set()       # reasons already logged: a broken git egg logs once, not every 30s
 def ready_where(path, default):
-    """(field, n): the project's unmerged ready tags - `ready/*` and `egg/*`
-    not yet merged into its default branch - as the {ready} format field, and the
-    count (None = could not tell). The field is ready_format with {n} and
-    {glyph} (ready_glyph) filled, or "" when there are none. Counted the way
-    `git ready list` counts (for-each-ref --no-merged), against
-    origin/<default> first, else the local default branch (no remote-tracking
-    ref); a branch tagged under both prefixes counts once; when neither
-    resolves the count is "?" - a silent "" would read exactly like "nothing ready".
-    Cached 30s like git_where; no git, no default, or
-    not a repo is "".
+    """(field, n): the project's open eggs - the ready tags not yet merged
+    into its default branch - as the {ready} format field, and the count
+    (None = could not tell). The field is ready_format with {n} and {glyph}
+    (ready_glyph) filled, or "" when there are none.
+    The sidebar never spells a tag name: `git egg tags --local --open` lists
+    the eggs, under every name an egg has, and n is the number of distinct
+    branches among them (a branch tagged under two names counts once).
+    --local reads this clone's tags and never the network; git egg measures
+    them against origin/HEAD, else the local default branch. "Could not
+    tell" is "?", never a silent "" that reads exactly like "nothing ready":
+    an egg git egg cannot place (no default branch to measure against), or
+    a git egg that is installed but fails. A git with no git egg at all is
+    "" with n 0, the same as nothing ready: git egg is an optional extension,
+    and without it there is nothing the badge could count. A missing or
+    failing git egg is logged once. Cached 30s like git_where; no git, no
+    default, or not a repo is "". Blocks for git egg: the render loop asks
+    ready_soon(). After 30s a count is re-checked, not re-run: git egg costs
+    a fork per tag ever laid, so it runs again only when egg_fingerprint()
+    moved (a tag or the commit git egg measures against). A "?" and a
+    missing git egg are always re-run: what changes them (git egg installed
+    or mended) moves no ref.
     The badge sits on the right of the project's row: ready tags are
     Easter eggs to go and hunt for, shown as a small emoji with the count
     to its left, so the emoji line up down the column."""
@@ -816,30 +841,136 @@ def ready_where(path, default):
     hit = _READY.get((path, default))
     if hit and now - hit[0] < 30:
         return hit[1]
-    n = 0
+    n, fp = 0, None
     if default:
-        n = None
-        for base in (f"refs/remotes/origin/{default}", f"refs/heads/{default}"):
-            try:
-                r = subprocess.run(["git", "-C", path, "for-each-ref", f"--no-merged={base}",
-                                    "--format=%(refname)", "refs/tags/ready/", "refs/tags/egg/"],
-                                   capture_output=True, text=True)
-            except (FileNotFoundError, PermissionError):
-                n = 0
-                break
-            if r.returncode == 0:
-                n = len({l.strip().split("/", 3)[-1] for l in r.stdout.splitlines() if l.strip()})
-                break
-            if "not a git repository" in r.stderr:
-                n = 0
-                break
+        fp = egg_fingerprint(path)
+        if (hit and fp is not None and len(hit) > 2 and hit[2] == fp
+                and hit[1][1] is not None):
+            _READY[(path, default)] = (now, hit[1], fp)
+            return hit[1]
+        n, why = count_eggs(path)
+        if why == GIT_EGG_MISSING:
+            fp = None                   # no fingerprint: re-run, so installing git egg shows
+        if why and why not in _READY_LOGGED:
+            _READY_LOGGED.add(why)
+            log_err("ready_where", why)
     field = ""
     if n != 0:
         field = CFG.get("ready_format", "{n}{glyph}").format(
             n="?" if n is None else n, glyph=CFG.get("ready_glyph", "\U0001F95A"))
     val = (field, n)
-    _READY[(path, default)] = (now, val)
+    _READY[(path, default)] = (now, val, fp)
     return val
+
+def egg_fingerprint(path):
+    """What `git egg tags --local --open` reads, cheaply: every tag with its
+    object (`git show-ref --tags`), and the commit it measures against,
+    chosen as git egg chooses it: origin/HEAD's target, else the local
+    init.defaultBranch, master or main. Three small git runs, where a git
+    egg is a fork per tag. Same fingerprint, same count. None when it
+    cannot be taken (no git, not a repo): then the count is simply re-run.
+    A branch moving elsewhere, or a fetch that brings no tag, moves nothing."""
+    def git(*args):
+        return subprocess.run(["git", "-C", path, *args], capture_output=True, text=True)
+    try:
+        tags = git("show-ref", "--tags")
+        if tags.returncode not in (0, 1):       # 1: no tags at all
+            return None
+        init = git("config", "--get", "init.defaultBranch").stdout.strip()
+        heads = [f"refs/heads/{b}" for b in (init, "master", "main") if b]
+        refs = git("for-each-ref", "--format=%(refname) %(symref) %(objectname)",
+                   "refs/remotes/origin/HEAD", *heads)
+        if refs.returncode != 0:
+            return None
+    except OSError:
+        return None
+    sha = {}
+    for line in refs.stdout.splitlines():
+        name, symref, obj = (line.split(" ") + ["", ""])[:3]
+        if name == "refs/remotes/origin/HEAD" and not symref:
+            continue                            # git egg asks symbolic-ref: a plain one is not it
+        sha[name] = obj
+    target = next((sha[r] for r in ["refs/remotes/origin/HEAD", *heads] if r in sha), "")
+    return (target, tags.stdout)
+
+GIT_EGG_MISSING = ("git egg is not installed: no egg badge is shown until a git "
+                   "carrying `git egg tags` is on PATH")
+def count_eggs(path):
+    """(n, why): the distinct branches with an open egg in PATH's repo, by
+    `git egg tags --local --open --json`. n is None when it cannot tell, and
+    why then says what failed (for the log); no git, or not a repo, is 0.
+    A git with no git egg is 0 too, with why GIT_EGG_MISSING: no badge, as
+    for nothing ready. An installed git egg that fails is None ("?")."""
+    cmd = ["git", "-C", path, "egg", "tags", "--local", "--open", "--json"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+    except (FileNotFoundError, PermissionError):
+        return 0, ""
+    err = r.stderr.strip()
+    if r.returncode != 0:
+        if "not a git repository" in err or "not in a git repository" in err:
+            return 0, ""
+        if not git_has_egg(path, err):
+            return 0, GIT_EGG_MISSING
+        return None, f"rc {r.returncode}: {' '.join(cmd[3:])} :: {err.splitlines()[0] if err else ''}"
+    try:
+        rows = json.loads(r.stdout)
+        if any(e["state"] == "unknown" for e in rows):
+            return None, ""             # no default branch to measure against: as before, "?"
+        return len({e["branch"] for e in rows}), ""
+    except (ValueError, TypeError, KeyError) as e:
+        return None, f"git egg tags --json: unreadable output ({e})"
+
+def git_has_egg(path, err):
+    """Does this git know an `egg` command at all? Asked only after `git egg`
+    failed, to tell a missing git egg (no badge) from a broken one ("?").
+    Git's own list of what it would run: builtins, git-* in its exec-path
+    and on PATH, and aliases, so an egg found any of the ways git finds one
+    counts as installed. A PATH lookup for git-egg alone would call a
+    builtin, exec-path or alias egg missing. git's "is not a git command"
+    is translated, so it is only the fallback, for a git too old to list
+    its commands (ERR is what `git egg` printed)."""
+    try:
+        r = subprocess.run(["git", "-C", path, "--list-cmds=builtins,main,others,alias"],
+                           capture_output=True, text=True)
+    except OSError:
+        return True
+    if r.returncode == 0:
+        return "egg" in r.stdout.split()
+    return "is not a git command" not in err
+
+_READY_ASK = set()          # (path, default) a counter is on
+_EGGS_POOL = threading.BoundedSemaphore(4)   # git egg counts at once: badge and picker share it
+_READY_LOCK = threading.Lock()
+def ready_soon(path, default):
+    """ready_where() for the render loop, which must never wait on it: one
+    git egg is ~1 s on a repo with a few dozen tags, where the for-each-ref
+    it replaced was ~0.02 s. A thread counts; the badge appears a refresh
+    later, and an expired count is shown until the new one lands, as the
+    picker's egg count does. Nothing counted yet is ("", 0). --once counts
+    inline. At most four counts run at once, shared with the picker's
+    (_EGGS_POOL): a row per project must not start a git egg per project."""
+    key = (path, default)
+    hit = _READY.get(key)
+    if ONESHOT or not default:
+        return ready_where(path, default)
+    if hit and time.time() - hit[0] < 30:
+        return hit[1]
+    with _READY_LOCK:
+        if key in _READY_ASK:
+            return hit[1] if hit else ("", 0)
+        _READY_ASK.add(key)
+    def work():
+        try:
+            with _EGGS_POOL:
+                ready_where(path, default)
+        except Exception as e:      # a thread's crash would only leave the badge stale
+            log_err("ready_soon", f"{path}: {e}")
+        finally:
+            with _READY_LOCK:
+                _READY_ASK.discard(key)
+    threading.Thread(target=work, daemon=True).start()
+    return hit[1] if hit else ("", 0)
 
 ONESHOT = False             # --once: resolve inline (main() sets it)
 _REPO = {}                  # repo_key(name) -> (resolved at, repo or "")
@@ -915,15 +1046,14 @@ def project_repo_now(name):
     return resolve_repo(name, key)
 
 def project_ready(name, fallback_path, fallback_default):
-    """ready_where() on the project's own repo, else on the active tab's."""
+    """ready_soon() on the project's own repo, else on the active tab's."""
     repo = project_repo(name)
     if repo:
-        return ready_where(repo, default_branch(repo))
-    return ready_where(fallback_path, fallback_default)
+        return ready_soon(repo, default_branch(repo))
+    return ready_soon(fallback_path, fallback_default)
 
 _EGGS = {}                  # repo_key(name) -> (counted at, (field, n))
 _EGGS_ASK = set()           # repo_keys a counter is on
-_EGGS_POOL = threading.BoundedSemaphore(4)
 def project_eggs(name):
     """(field, n) for a picker row: the ready tags waiting in NAME's own repo,
     counted the way the project row's badge counts them (ready_where), or
@@ -1898,12 +2028,54 @@ SSH_CM = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR
 # This was once a fixed --no-context, so a remote row
 # rendered `-` for context however the format was set - which reads as "that
 # seat is broken", not "we did not ask".
-REMOTE_CMD = ('session list --json' + ('' if "recap" in CFG["agent_format"] + CFG.get("agent_format2", "") else ' --no-recap')
-              + ('' if wants_context(CFG["agent_format"] + CFG.get("agent_format2", "")) else ' --no-context')
-              + '; printf "\\n---PANES\\n"; '
-              'tmux list-panes -a -F "#{pane_id}\t#{session_name}\t#{window_name}\t#{window_active}\t'
-              '#{pane_active}\t#{pane_current_path}\t#{window_index}"; printf "\\n---SESS\\n"; '
-              'tmux list-sessions -F "#{session_name}\t#{session_windows}\t#{session_attached}"')
+REMOTE_LIST = ('session list --json' + ('' if "recap" in CFG["agent_format"] + CFG.get("agent_format2", "") else ' --no-recap')
+               + ('' if wants_context(CFG["agent_format"] + CFG.get("agent_format2", "")) else ' --no-context'))
+
+# A remote host may run more than one tmux server: its default one, and one
+# per store. `session list` there names each seat's server (`tmux_socket`, the
+# -L name), and pane ids repeat across servers, so a remote pane is a server
+# AND an id. The poll once asked only the default server: a seat on any other
+# had no session, so a click on it could only refuse (or, with a default
+# server running too, be read as that server's pane of the same id).
+REMOTE_SERVER_OK = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")   # a name that may go into a remote command
+REMOTE_SERVERS = {}               # host -> the servers its last poll asked, the default first
+
+def remote_server(a):
+    """The tmux server a remote seat names, or `default`: an older session
+    list names none, and the default server is where its pane id was read.
+    Only a string names a server: any other value the far host sends names
+    none, so it cannot end that host's poll."""
+    s = a.get("tmux_socket") if isinstance(a, dict) else None
+    return s if isinstance(s, str) and s else "default"
+
+def remote_key(server, pane):
+    """A pane on a remote host, as REMOTE's p2s and p2w key it: `SERVER:%N`,
+    never the bare id."""
+    return f"{server}:{pane}"
+
+def remote_servers(agents_):
+    """The servers to ask on a host: the default, then each one its seats
+    name, sorted. A name that is not plain is never sent: it comes from the
+    far host and would be written into a shell command there."""
+    named = {remote_server(a) for a in agents_}
+    return ("default",) + tuple(sorted(s for s in named
+                                       if s != "default" and REMOTE_SERVER_OK.fullmatch(s)))
+
+def remote_tmux(server):
+    """`tmux` on a remote host's SERVER, as a remote command writes it. The
+    default server takes no -L, as before servers were named."""
+    return "tmux" if server == "default" else "tmux -L " + shlex.quote(server)
+
+def remote_cmd(servers):
+    """What one poll runs on the far host: the seats, then the panes and the
+    sessions of each of SERVERS, every row led by its server's name. The
+    default server goes first, so the call's exit status is that of the last
+    server a seat names, not of a default server the host may not run."""
+    panes_ = "; ".join(f'{remote_tmux(s)} list-panes -a -F "{s}\t#{{pane_id}}\t#{{session_name}}\t#{{window_name}}\t'
+                       '#{window_active}\t#{pane_active}\t#{pane_current_path}\t#{window_index}"' for s in servers)
+    sess_ = "; ".join(f'{remote_tmux(s)} list-sessions -F "{s}\t#{{session_name}}\t#{{session_windows}}\t'
+                      '#{session_attached}"' for s in servers)
+    return REMOTE_LIST + '; printf "\\n---PANES\\n"; ' + panes_ + '; printf "\\n---SESS\\n"; ' + sess_
 
 # ssh forwards TERM, and a host without Ghostty's terminfo answers every tmux
 # call with "missing or unsuitable terminal: xterm-ghostty" -- which is exactly
@@ -1929,58 +2101,121 @@ def fetch_remote(host):
             REMOTE[host] = {"agents": [], "sessions": [], "p2s": {}, "p2w": {}, "ok": False,
                             "err": "not connected \u00b7 ssh " + host, "t": time.time()}
             return
+    asked = REMOTE_SERVERS.get(host) or ("default",)
     try:
-        r = subprocess.run(["ssh", *SSH_CM, host, REMOTE_CMD], capture_output=True, text=True,
-                           timeout=20, env=SSH_ENV)
+        r = remote_poll(host, asked)
+        agents_, pl, sess = remote_read(r.stdout)
+        want = remote_servers(agents_)
+        if set(want) - set(asked):
+            # The seats name a server this call did not ask: a host's first
+            # poll, or a server new since the last. Ask again now, once, so
+            # their rows have a session in this refresh, not the next.
+            try:
+                r2 = remote_poll(host, want)
+                r, asked = r2, want
+                agents_, pl, sess = remote_read(r.stdout)
+            except (subprocess.TimeoutExpired, OSError):
+                pass                  # keep the first answer; the next refresh asks them
+        REMOTE_SERVERS[host] = remote_servers(agents_)
         out = r.stdout
     except (subprocess.TimeoutExpired, OSError) as e:
         REMOTE[host] = {"agents": [], "sessions": [], "p2s": {}, "p2w": {}, "ok": False,
                         "err": str(e).splitlines()[0][:24], "t": time.time()}
         return
+    REMOTE[host] = {"agents": agents_, "sessions": sess,
+                    "p2s": {remote_key(p[0], p[1]): p[2] for p in pl},
+                    "p2w": {remote_key(p[0], p[1]): p[3] for p in pl}, "ok": r.returncode == 0 or bool(agents_ or sess),
+                    "err": (r.stderr.strip().splitlines() or [""])[-1][:24] if r.returncode else "", "t": time.time()}
+    try:   # evidence: what this process last saw from the host (for a host row that shows nothing)
+        with _open_private(state(f"sidebar-remote-{host}.json")) as f:
+            json.dump({"t": time.strftime("%H:%M:%S"), "rc": r.returncode, "n_agents": len(agents_),
+                       "servers": list(asked),
+                       "sessions": sess, "err": REMOTE[host]["err"], "stderr": r.stderr[-600:],
+                       "stdout_tail": out[-400:], "env_term": os.environ.get("TERM", ""), "path": os.environ.get("PATH", "")[:200]}, f)
+    except OSError:
+        pass
+    if r.returncode == 0 and sess:
+        live = {}
+        for x in sess:
+            live.setdefault(x[0], set()).add(x[1])
+        flag_ended_tabs(host, live)
+
+def remote_seat(host, R, a):
+    """A remote seat's row: seat A of HOST's poll R, with its host, its tmux
+    server, and the session and window its pane is in on that server (empty
+    when the poll listed no such pane there)."""
+    server = remote_server(a)
+    key = remote_key(server, a.get("tmux_pane") or "")
+    return dict(a, _host=host, _server=server, _window=R.get("p2w", {}).get(key, ""),
+                _session=R.get("p2s", {}).get(key, ""))
+
+def remote_poll(host, servers):
+    """One ssh call: remote_cmd(SERVERS) on HOST."""
+    return subprocess.run(["ssh", *SSH_CM, host, remote_cmd(servers)], capture_output=True, text=True,
+                          timeout=20, env=SSH_ENV)
+
+def remote_read(out):
+    """(seats, pane rows, session rows) of one poll's stdout. A pane row is
+    [server, pane, session, window, ...] and a session row [server, name,
+    windows, attached]."""
     js, _, rest = out.partition("---PANES")
     pn, _, ss = rest.partition("---SESS")
     try:
         agents_ = json.loads(js.strip() or "[]")
     except json.JSONDecodeError:
         agents_ = []
-    pl = [l.split("\t") for l in pn.splitlines() if l.count("\t") == 6]
-    sess = [l.split("\t") for l in ss.splitlines() if l.count("\t") == 2]
-    REMOTE[host] = {"agents": agents_, "sessions": sess, "p2s": {p[0]: p[1] for p in pl},
-                    "p2w": {p[0]: p[2] for p in pl}, "ok": r.returncode == 0 or bool(agents_ or sess),
-                    "err": (r.stderr.strip().splitlines() or [""])[-1][:24] if r.returncode else "", "t": time.time()}
-    try:   # evidence: what this process last saw from the host (for a host row that shows nothing)
-        with _open_private(state(f"sidebar-remote-{host}.json")) as f:
-            json.dump({"t": time.strftime("%H:%M:%S"), "rc": r.returncode, "n_agents": len(agents_),
-                       "sessions": sess, "err": REMOTE[host]["err"], "stderr": r.stderr[-600:],
-                       "stdout_tail": out[-400:], "env_term": os.environ.get("TERM", ""), "path": os.environ.get("PATH", "")[:200]}, f)
-    except OSError:
-        pass
-    if r.returncode == 0 and sess:
-        flag_ended_tabs(host, {x[0] for x in sess})
+    agents_ = [a for a in agents_ if isinstance(a, dict)] if isinstance(agents_, list) else []
+    pl = [l.split("\t") for l in pn.splitlines() if l.count("\t") == 7]
+    sess = [l.split("\t") for l in ss.splitlines() if l.count("\t") == 3]
+    return agents_, pl, sess
 
-# The attach a remote tab runs (remote_attach) ends in this, then =SESSION.
-ATTACH_TAIL = "exec tmux attach -t "
+# The attach a remote tab runs (remote_attach) ends in this, then
+# `[-L SERVER] attach -t =SESSION`.
+ATTACH_HEAD = "exec tmux "
 
-def tab_attach_session(start_cmd):
-    """The remote session a tab was opened on, read from its pane's start
-    command (`ssh ... HOST "... exec tmux attach -t =SESSION"`), or None
-    when the pane is not a remote attach or cannot be read."""
+def tab_attach(start_cmd):
+    """(server, session) a tab was opened on, read from its pane's start
+    command (`ssh ... HOST "... exec tmux [-L SERVER] attach -t =SESSION"`),
+    or None when the pane is not a remote attach or cannot be read. An attach
+    with no -L is on the default server: the only form before servers were
+    named, and the form the default server still gets."""
     try:
         argv = shlex.split(start_cmd)
-        tail = argv[-1].rpartition(ATTACH_TAIL)[2] if argv and ATTACH_TAIL in argv[-1] else ""
+        tail = argv[-1].rpartition(ATTACH_HEAD)[2] if argv and ATTACH_HEAD in argv[-1] else ""
         # tmux writes the start command with each `$` escaped as `\$` inside
         # double quotes, an escape shlex leaves in place. Undo it, or a live
         # session with a `$` in its name reads as another name and is flagged.
         words = shlex.split(tail.replace("\\$", "$"))
     except ValueError:
         return None
-    if len(words) != 1 or not words[0].startswith("=") or len(words[0]) < 2:
+    server = "default"
+    if len(words) == 5 and words[0] == "-L":
+        server, words = words[1], words[2:]
+    if len(words) != 3 or words[:2] != ["attach", "-t"] or not words[2].startswith("=") or len(words[2]) < 2:
         return None
-    return words[0][1:]
+    return server, words[2][1:]
+
+def remote_tabs(lsess):
+    """{window id: (server, session)} of the local host session LSESS: each
+    tab that is a remote attach, by what its own attach names. A tab flagged
+    as ended is left out: it shows another session now."""
+    out = sh(["tmux", "-L", "default", "list-panes", "-s", "-t", "=" + lsess, "-F",
+              "#{window_id}\t#{@sessionview_remote_ended}\t#{pane_start_command}"])
+    tabs = {}
+    for line in out.splitlines():
+        wid, ended, start = (line.split("\t", 2) + ["", ""])[:3]
+        if not wid.startswith("@") or wid in tabs or ended:
+            continue
+        at = tab_attach(start)
+        if at:
+            tabs[wid] = at
+    return tabs
 
 def flag_ended_tabs(host, live):
     """Flag each tab of the local HOST session whose remote session is not in
-    LIVE (the names a clean poll just listed). A remote host runs
+    LIVE ({server: the names a clean poll just listed there}). A tab on a
+    server LIVE does not hold (not asked, or it did not answer) is left
+    alone: nothing was learned about it. A remote host runs
     detach-on-destroy off, so when a session ends, the client in our tab is
     moved to another session there and the tab keeps the old name: it shows
     a live, different session under a name that is gone.
@@ -2004,11 +2239,12 @@ def flag_ended_tabs(host, live):
         wid, name, ended, start = (line.split("\t", 3) + ["", "", ""])[:4]
         if not wid.startswith("@") or wid in seen or ended:
             continue
-        rs = tab_attach_session(start)
-        if rs is None:
+        at = tab_attach(start)
+        if at is None:
             continue
         seen.add(wid)
-        if rs in live:
+        server, rs = at
+        if server not in live or rs in live[server]:
             continue
         subprocess.run(["tmux", "-L", "default", "set-option", "-w", "-t", wid,
                         "@sessionview_remote_ended", rs], capture_output=True)
@@ -2024,7 +2260,7 @@ def remote_loop(host):
 #: ssh to. tmux/agent-menu.conf reads it by name.
 REMOTE_HOST_OPTION = "@sessionview_remote_host"
 
-def remote_attach(host, session, pane=""):
+def remote_attach(host, session, pane="", server="default"):
     """One LOCAL tmux session per remote host, named after the host, holding
     one window per remote session (named after it) running ssh -t host tmux
     attach. A click on a remote seat switches the sessionview client there, so the
@@ -2035,7 +2271,10 @@ def remote_attach(host, session, pane=""):
     sessions. The host session is hidden from the local project list;
     the host line in the sidebar is the row for it. With a pane, the remote
     window/pane is selected first (over the control socket, so it also
-    works when the local window already exists).
+    works when the local window already exists). SERVER is the tmux server
+    the session lives on there: select and attach both name it, and a tab is
+    found again by the server and session its own attach names, so two
+    servers' sessions of one name are two tabs.
 
     No SESSION (a seat whose pane is in no session on its host: a stale pane
     id, a pane on another tmux server there, a partial poll) refuses with a
@@ -2043,23 +2282,25 @@ def remote_attach(host, session, pane=""):
     a bare `=` is tmux's mouse-target token, so it failed, the new tab
     closed and the user landed on some other tab."""
     if not session:
-        return note(f"pane {pane} is in no tmux session on {host}, so there is nothing to attach"
+        where = pane if server == "default" else remote_key(server, pane)
+        return note(f"pane {where} is in no tmux session on {host}, so there is nothing to attach"
                     if pane else f"no session on {host} to attach", title="not attached")
     lsess = host                      # "@host" would parse as a window id
     local = sh(["tmux", "-L", "default", "list-sessions", "-F", "#{session_name}"]).split()
-    have = (sh(["tmux", "-L", "default", "list-windows", "-t", "=" + lsess, "-F", "#{window_name}"]).splitlines()
-            if lsess in local else None)
+    have = remote_tabs(lsess) if lsess in local else None
+    rt = remote_tmux(server)
     sel = ""
     if pane:
-        sel = f"tmux select-window -t {shlex.quote(pane)}; tmux select-pane -t {shlex.quote(pane)}; "
-    if have is not None and session in have:
+        sel = f"{rt} select-window -t {shlex.quote(pane)}; {rt} select-pane -t {shlex.quote(pane)}; "
+    tab = next((w for w, at in (have or {}).items() if at == (server, session)), "")
+    if tab:
         if sel:
             subprocess.run(["ssh", *SSH_CM, host, sel.rstrip("; ")],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["tmux", "-L", "default", "select-window", "-t", f"={lsess}:{session}"])
+        subprocess.run(["tmux", "-L", "default", "select-window", "-t", tab])
         move_client("default", lsess)
         return
-    cmd = sel + f"exec tmux attach -t ={shlex.quote(session)}"
+    cmd = sel + f"exec {rt} attach -t ={shlex.quote(session)}"
     ssh = ["ssh", "-t", *SSH_CM, host, cmd]
     if have is None:
         new = ["new-session", "-d", "-s", lsess]
@@ -2157,9 +2398,11 @@ def agent_fields(a, window="", dups=(), model_w=0):
 _TABS = {}
 WRITE_TABS = True
 TAB_CH = {"busy": "\u25d0", "idle": "\u25cf",
-          "blocked": "\u25a0", "waiting": "\u25a0"}
+          "blocked": "\u25a0", "waiting": "\u25a0",
+          "up": "\u25b2", "finished": "\u2713", "settled": "\u25c6", "parked": "\u25c7"}
 TAB_FG = {"busy": "#f9e2af", "idle": "#a6e3a1",
-          "blocked": "#f38ba8", "waiting": "#f38ba8"}
+          "blocked": "#f38ba8", "waiting": "#f38ba8",
+          "up": "#fab387", "finished": "#94e2d5", "settled": "#89b4fa", "parked": "#fab387"}
 
 def tab_glyphs(by_win, pl):
     if not WRITE_TABS or not CFG.get("tab_glyphs", True):
@@ -2388,14 +2631,15 @@ def idle_minutes_setting(key):
 
 def fmt_idle_cell(a):
     """The {idle_m} cell, IDLE_W columns wide whatever it holds. Blank unless
-    the seat is IDLE (seat_word says idle): idle_s is the time in
+    the seat is IDLE or has a hand (seat_word says idle, up, parked, finished or settled): idle_s is the time in
     the current state, so a seat busy for an hour has a large idle_s too,
     and must show nothing.
     An idle seat shows its whole minutes (`34m`; hours past 999m): dim grey,
     then orange and bold from agent_idle_orange, red and bold from
     agent_idle_red, blinking from agent_idle_blink when that is set (it is
     off by default)."""
-    if seat_word(a) != "idle":
+    word = seat_word(a)
+    if word != "idle" and word not in HAND_WORDS:
         return " " * IDLE_W
     try:
         secs = max(0, int(a.get("idle_s") or 0))
@@ -2405,6 +2649,8 @@ def fmt_idle_cell(a):
     text = (f"{mins}m" if mins < 1000 else f"{secs // 3600}h").rjust(IDLE_W)
     red, orange = idle_minutes_setting("agent_idle_red"), idle_minutes_setting("agent_idle_orange")
     blink = idle_minutes_setting("agent_idle_blink")
+    if word in ("finished", "settled"):      # done, not stuck: always dim
+        red = orange = None
     if red is not None and mins >= red:
         on = C_IDLE_RED + "\033[1m"
     elif orange is not None and mins >= orange:
@@ -2636,21 +2882,23 @@ def render_base(height=None):
             put(C_DIM + lay(f" {host}\t{R.get('err') or 'unreachable'} ", WIDTH) + NOFG)
             continue
         hsel = (host == cur_sess)
-        hwin = (sh(["tmux", "display-message", "-p", "-t", "=" + host, "#{window_name}"]).strip()
-                if hsel else "")
+        hwin, _, hstart = (sh(["tmux", "display-message", "-p", "-t", "=" + host,
+                                "#{window_name}\t#{pane_start_command}"]).rstrip("\n").partition("\t")
+                           if hsel else ("", "", ""))
+        hat = tab_attach(hstart) if hsel else None    # the shown tab's own attach, else its name
         put(paint(lay(f" {host}", WIDTH), hsel) if hsel else C_DIM + lay(f" {host}", WIDTH) + NOFG,
             ("session", host) if hsel else None, hsel)
         rby = {}
         for a in R["agents"]:
-            sname = R["p2s"].get(a.get("tmux_pane") or "")
+            sname = R["p2s"].get(remote_key(remote_server(a), a.get("tmux_pane") or ""))
             if sname:
-                rby.setdefault(sname, []).append(seat_word(a) or "")
-        for name, nwin, att in R["sessions"]:
-            st = rollup(rby.get(name, []))
+                rby.setdefault((remote_server(a), sname), []).append(seat_word(a) or "")
+        for server, name, nwin, att in R["sessions"]:
+            st = rollup(rby.get((server, name), []))
             g = GLYPH.get(st, " ") if st else " "
-            rsel = hsel and name == hwin
+            rsel = hsel and ((server, name) == hat if hat else name == hwin)
             put(paint(lay(f" {g} {name}", WIDTH), rsel) if rsel else C_NAME + lay(f" {g} {name}", WIDTH) + NOFG,
-                ("rsession", (host, name)), rsel)
+                ("rsession", (host, name, server)), rsel)
             for _ in range(int(CFG.get("project_gap", 0) or 0)):
                 put("")
     # -- the agent rows, decided BEFORE the layout so overflow can be measured --
@@ -2661,9 +2909,7 @@ def render_base(height=None):
         for a in R.get("agents", []):
             if seat_hidden(a, hide):
                 continue
-            pane = a.get("tmux_pane") or ""
-            ag.append(dict(a, _host=host, _window=R.get("p2w", {}).get(pane, ""),
-                           _session=R.get("p2s", {}).get(pane, "")))
+            ag.append(remote_seat(host, R, a))
     # the scope, then the sort: a pinned row shows under every scope. The
     # store's session set (its tm projects, its own session, a live legacy
     # `store`) is asked for only under `store`: all and project cost nothing.
@@ -3082,9 +3328,11 @@ def jump(target):
     global SOCK
     kind, val = target
     if kind == "rsession":
-        return remote_attach(*val)
+        host, name, *server = val
+        return remote_attach(host, name, server=server[0] if server else "default")
     if kind in ("rpane", "ragent"):
-        return remote_attach(val["_host"], val.get("_session") or "", val.get("tmux_pane") or "")
+        return remote_attach(val["_host"], val.get("_session") or "", val.get("tmux_pane") or "",
+                             val.get("_server") or "default")
     if kind == "xpane":
         # A seat on ANOTHER store's server. The VIEW follows first - SOCK is
         # that server from here on, so every tmx() below names it explicitly

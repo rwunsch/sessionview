@@ -105,10 +105,12 @@ class RecencyRungs(LandingCase):
     def test_no_server_is_none(self):
         self.assertEqual(self.landing(), (1, ""))
 
+    @support.needs_host
     def test_one_session(self):
         self.new("work")
         self.assertEqual(self.landing(), (0, "work"))
 
+    @support.needs_host
     def test_attached_beats_newer_never_attached(self):
         self.new("old")
         self.attach("old")
@@ -116,6 +118,7 @@ class RecencyRungs(LandingCase):
         self.new("newer")
         self.assertEqual(self.landing(), (0, "old"))
 
+    @support.needs_host
     def test_most_recent_attach_wins_switch_client_counts(self):
         self.new("a")
         self.new("b")
@@ -125,23 +128,27 @@ class RecencyRungs(LandingCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.landing(), (0, "b"))
 
+    @support.needs_host
     def test_none_attached_newest(self):
         self.new("first")
         time.sleep(1.1)
         self.new("second")
         self.assertEqual(self.landing(), (0, "second"))
 
+    @support.needs_host
     def test_same_second_tie_is_deterministic(self):
         # Made in one second (or the later one is newer): either way, "a".
         self.new("b")
         self.new("a")
         self.assertEqual(self.landing(), (0, "a"))
 
+    @support.needs_host
     def test_name_with_spaces_whole(self):
         self.new("my project")
         self.assertEqual(self.landing(), (0, "my project"))
 
 
+@support.needs_host
 class SeatRung(LandingCase):
     """(b) rung 1, and every way it falls through."""
 
@@ -191,6 +198,7 @@ class SeatRung(LandingCase):
         self.assertEqual(self.landing(SESSIONVIEW_PYTHON=""), (0, "other"))
 
 
+@support.needs_host
 class FrameLanding(LandingCase):
     """(c) and (d): the frame itself, run outside tmux in a pane of the
     driver server (HijackCase's), attaching on the private `default`."""

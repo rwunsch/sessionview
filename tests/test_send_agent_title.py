@@ -27,6 +27,7 @@ SESSION = "svtitle"
 FORMAT = "#{session_name}"
 
 
+@support.needs_host
 class TitleIsLiteral(unittest.TestCase):
 
     def setUp(self):

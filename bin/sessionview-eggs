@@ -1,0 +1,797 @@
+#!/bin/sh
+''':'
+# Started by sh: re-run this file with a Python 3.11 or newer. The rest of
+# the file is Python; to Python, these lines are one string. Stdlib only.
+# -h/--help and every argument are checked here, in sh, before any Python
+# runs: a bad argument is exit 2, the usage on stderr, no git asked.
+usage() { cat <<'USAGE'
+sessionview-eggs: the census of open eggs, and the eggs page.
+
+An egg is an annotated tag egg/BRANCH that says a branch is ready to merge.
+
+usage: sessionview-eggs --census [ROOT...]
+       sessionview-eggs --follow [ROOT...]
+       sessionview-eggs --from FILE [--plain] [--cols N] [--rows N]
+
+  --census  print the open eggs under the ROOTs as one JSON line, {"eggs": [...]}
+  --follow  print that line, then again whenever it changes (looked at every 30 s);
+            it ends when its parent does
+  --from    show the eggs FILE holds ({"eggs": [...], "days": N}, as the sidebar
+            writes it) on a page: a list grouped by project, then one egg. In a
+            terminal: Up and Down (or k and j) pick, Enter or a click opens, o
+            shows the older eggs, q or Esc goes back or closes.
+  --plain   print the list once as text, with no colour, and exit
+  --cols N  that list's width in columns (default 80)
+  --rows N  its height in rows (default 40)
+
+Each ROOT is a repo, or a folder whose child folders are repos. The census is
+pure of the terminal: no colour, no page; the page loads sessionview-ask beside
+this file only when it is asked for. Every string from git is stripped of
+control characters before it is returned.
+USAGE
+}
+refuse() { echo "sessionview-eggs: $1" >&2; usage >&2; exit 2; }
+mode=""; prev=""; file=""; plain=""; sized=""
+for a in "$@"; do
+  case "$a" in -h|--help) usage; exit 0;; esac
+done
+for a in "$@"; do
+  if [ -z "$mode" ]; then
+    case "$a" in
+      --census|--follow|--from) mode="$a"; continue;;
+      *) refuse "unknown argument '$a'";;
+    esac
+  fi
+  case "$prev" in
+    --cols|--rows)
+      case "$a" in ""|*[!0-9]*) refuse "$prev needs a number";; esac
+      prev=""; continue;;
+  esac
+  case "$mode" in
+    --from)
+      case "$a" in
+        --cols|--rows) prev="$a"; sized=1;;
+        --plain) plain=1;;
+        -*) refuse "unknown argument '$a'";;
+        *) [ -z "$file" ] || refuse "one FILE at a time: '$a' is a second"; file="$a";;
+      esac;;
+    *) case "$a" in -*) refuse "unknown argument '$a'";; esac;;
+  esac
+done
+[ -n "$mode" ] || refuse "needs --census, --follow or --from"
+[ -z "$prev" ] || refuse "$prev needs a value"
+if [ "$mode" = --from ]; then
+  [ -n "$file" ] || refuse "--from needs a FILE"
+  if [ -n "$sized" ] && [ -z "$plain" ]; then refuse "--cols and --rows go with --plain"; fi
+fi
+[ -n "${SESSIONVIEW_PYTHON:-}" ] && exec "$SESSIONVIEW_PYTHON" "$0" "$@"
+for p in python3.14 python3.13 python3.12 python3.11 python3; do
+  command -v "$p" >/dev/null 2>&1 || continue
+  "$p" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null && exec "$p" "$0" "$@"
+done
+echo "sessionview-eggs: needs Python 3.11 or newer and found none on PATH (macOS ships 3.9)." >&2
+exit 1
+':'''
+__doc__ = """sessionview-eggs: the census of open eggs, and the eggs page.
+
+An egg is an annotated tag egg/BRANCH that says a branch is ready to merge.
+
+usage: sessionview-eggs --census [ROOT...]
+       sessionview-eggs --follow [ROOT...]
+       sessionview-eggs --from FILE [--plain] [--cols N] [--rows N]
+
+  --census  print the open eggs under the ROOTs as one JSON line, {"eggs": [...]}
+  --follow  print that line, then again whenever it changes (looked at every 30 s);
+            it ends when its parent does
+  --from    show the eggs FILE holds ({"eggs": [...], "days": N}, as the sidebar
+            writes it) on a page: a list grouped by project, then one egg. In a
+            terminal: Up and Down (or k and j) pick, Enter or a click opens, o
+            shows the older eggs, q or Esc goes back or closes.
+  --plain   print the list once as text, with no colour, and exit
+  --cols N  that list's width in columns (default 80)
+  --rows N  its height in rows (default 40)
+
+Each ROOT is a repo, or a folder whose child folders are repos. The census is
+pure of the terminal: no colour, no page; the page loads sessionview-ask beside
+this file only when it is asked for. Every string from git is stripped of
+control characters before it is returned.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+EVERY = 30
+
+_CTRL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def clean(text):
+    """TEXT without C0 and C1 control characters, except newline and tab."""
+    return _CTRL.sub("", text)
+
+
+def _has_git(p):
+    return os.path.lexists(os.path.join(p, ".git"))
+
+
+def repos(roots):
+    """Sorted absolute repo paths under ROOTS: each root's child folders with a
+    .git (folder or file), and a root that holds one itself."""
+    found = set()
+    for root in roots:
+        root = os.path.abspath(os.path.expanduser(root))
+        if _has_git(root):
+            found.add(root)
+        try:
+            names = os.listdir(root)
+        except OSError:
+            continue
+        for n in names:
+            p = os.path.join(root, n)
+            if os.path.isdir(p) and _has_git(p):
+                found.add(p)
+    return sorted(found)
+
+
+def _read(p):
+    with open(p, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def common(path):
+    """Realpath of PATH's common git dir, read without a fork; None if unreadable."""
+    dot = os.path.join(path, ".git")
+    try:
+        if os.path.isdir(dot):
+            return os.path.realpath(dot)
+        line = next((l for l in _read(dot).splitlines() if l.startswith("gitdir:")), None)
+        if line is None:
+            return None
+        gd = os.path.join(path, line[len("gitdir:"):].strip())
+        gd = os.path.realpath(gd)
+        cf = os.path.join(gd, "commondir")
+        if os.path.isfile(cf):
+            return os.path.realpath(os.path.join(gd, _read(cf).strip()))
+        return gd if os.path.isdir(gd) else None
+    except (OSError, ValueError):
+        return None
+
+
+def has_eggs(common_dir):
+    """Does COMMON_DIR hold an egg tag, loose or packed? No fork."""
+    if os.path.exists(os.path.join(common_dir, "refs", "tags", "egg")):
+        return True
+    try:
+        return " refs/tags/egg/" in _read(os.path.join(common_dir, "packed-refs"))
+    except OSError:
+        return False
+
+
+def fingerprint(path, run=subprocess.run):
+    """(default branch tip, `git show-ref --tags` output), or None."""
+    def git(*args):
+        return run(["git", "-C", path, *args], capture_output=True, text=True, timeout=20)
+    try:
+        tags = git("show-ref", "--tags")
+        if tags.returncode not in (0, 1):
+            return None
+        init = git("config", "--get", "init.defaultBranch").stdout.strip()
+        heads = [f"refs/heads/{b}" for b in (init, "master", "main") if b]
+        refs = git("for-each-ref", "--format=%(refname) %(symref) %(objectname)",
+                   "refs/remotes/origin/HEAD", *heads)
+        if refs.returncode != 0:
+            return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    sha = {}
+    for line in refs.stdout.splitlines():
+        name, symref, obj = (line.split(" ") + ["", ""])[:3]
+        if name == "refs/remotes/origin/HEAD" and not symref:
+            continue
+        sha[name] = obj
+    target = next((sha[r] for r in ["refs/remotes/origin/HEAD", *heads] if r in sha), "")
+    return (clean(target), clean(tags.stdout))
+
+
+def _s(v):
+    return clean(v) if isinstance(v, str) else ("" if v is None else v)
+
+
+def eggs_of(path, run=subprocess.run):
+    """The open eggs of the repo at PATH, newest first; None when `git egg tags` fails."""
+    try:
+        r = run(["git", "-C", path, "egg", "tags", "--local", "--open", "--json"],
+                capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            return None
+        tags = json.loads(r.stdout)
+        if not isinstance(tags, list):
+            return None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    meta = {}
+    try:
+        fmt = "%(refname)%00%(taggerdate:unix)%00%(creatordate:unix)%00%(taggername)%00%(contents:subject)"
+        r = run(["git", "-C", path, "for-each-ref", "--format=" + fmt, "refs/tags/egg/"],
+                capture_output=True, text=True, timeout=30)
+        if r.returncode == 0:
+            for line in r.stdout.split("\n"):
+                f = (line.split("\0") + [""] * 5)[:5]
+                if f[0]:
+                    meta[clean(f[0]).removeprefix("refs/tags/")] = f[1:]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    rows = []
+    for t in tags:
+        if not isinstance(t, dict):
+            continue
+        tag = _s(t.get("tag", ""))
+        tdate, cdate, by, subj = meta.get(tag.removeprefix("refs/tags/"), ["", "", "", ""])
+        try:
+            laid = int(clean(tdate) or clean(cdate) or 0)
+        except ValueError:
+            laid = 0
+        title = clean(subj)
+        title = title[2:] if title.startswith("# ") else title
+        rows.append({"repo": clean(os.path.basename(path.rstrip("/"))), "path": clean(path),
+                     "branch": _s(t.get("branch", "")), "tag": tag,
+                     "commit": _s(t.get("commit", "")), "approval": _s(t.get("approval", "")),
+                     "laid": laid, "by": clean(by), "title": title})
+    rows.sort(key=lambda r: -r["laid"])
+    return rows
+
+
+def census(roots, cache, run=subprocess.run):
+    """{"eggs": rows, "failed": names}: the rows by repo name then newest first, and the
+    repos that hold an egg tag but could not be read (git egg failed or is missing).
+    CACHE is {common dir: (fingerprint, rows)}, kept by the caller."""
+    seen, out, failed = set(), [], []
+    for path in repos(roots):
+        cd = common(path)
+        if cd is None or cd in seen:
+            continue
+        seen.add(cd)
+        if not has_eggs(cd):
+            continue
+        if os.path.basename(cd) == ".git":           # a worktree met first: the egg is its repo's
+            path = os.path.dirname(cd)
+        fp = fingerprint(path, run)
+        hit = cache.get(cd)
+        if hit is not None and fp is not None and hit[0] == fp:
+            rows = hit[1]
+        else:
+            rows = eggs_of(path, run)
+            if rows is None:
+                cache.pop(cd, None)
+                failed.append(clean(os.path.basename(path.rstrip("/"))))
+                continue
+            cache[cd] = (fp, rows)
+        out.extend(rows)
+    for cd in [k for k in cache if k not in seen or not has_eggs(k)]:
+        del cache[cd]
+    out.sort(key=lambda r: (r["repo"], -r["laid"]))
+    return {"eggs": out, "failed": sorted(failed)}
+
+
+def split(rows, days, now):
+    """(new, old): old when laid is 0 or NOW - laid is more than DAYS days."""
+    new, old = [], []
+    for r in rows:
+        (old if not r["laid"] or now - r["laid"] > days * 86400 else new).append(r)
+    return new, old
+
+
+# -- the page: a list of the eggs, then one egg ------------------------------
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ENTER = "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[2J"   # as sessionview-ask's live() writes them
+LEAVE = "\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l"
+LIST_KEYS = "↑↓ move   Enter the egg   o older   q close"
+EGG_KEYS = "Space b page   q back"
+_K = None
+_ASK_ID = re.compile(r"<[^\s<>]+@[^\s<>]+>")
+_TRAILER = re.compile(r"^([A-Za-z][A-Za-z0-9-]*):[ \t]*(.*)$")
+_ROW = {"repo": "", "path": "", "branch": "", "tag": "", "commit": "", "approval": "",
+        "laid": 0, "by": "", "title": ""}
+
+
+def ask_mod():
+    """bin/sessionview-ask beside this file, loaded once: the page's drawing kit."""
+    global _K
+    if _K is None:
+        loader = importlib.machinery.SourceFileLoader("sessionview_ask", os.path.join(HERE, "sessionview-ask"))
+        spec = importlib.util.spec_from_loader("sessionview_ask", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        _K = mod
+    return _K
+
+
+def ago(seconds):
+    """The agents sidebar's age under 48 hours, else whole days."""
+    s = max(0, int(seconds or 0))
+    return ask_mod().A.age(s) if s < 48 * 3600 else "%dd" % (s // 86400)
+
+
+def shown(rows, days, now, older=False):
+    """The eggs the list shows: the new ones, then the old ones when OLDER."""
+    new, old = split(rows, days, now)
+    return new + old if older else new
+
+
+def _groups(eggs):
+    """[(project, [index into EGGS])], projects in the order they first come."""
+    out = {}
+    for i, r in enumerate(eggs):
+        out.setdefault(r["repo"], []).append(i)
+    return list(out.items())
+
+
+def _order(eggs):
+    """The indexes of EGGS in the order the list draws them."""
+    return [i for _, ix in _groups(eggs) for i in ix]
+
+
+def _drawer(look, width):
+    """(P, line): the look's colours, and line(left, right) that paints one row of
+    exactly WIDTH columns: LEFT's (words, fg, bold) cut to fit, RIGHT's at the right."""
+    K = ask_mod()
+    P = K.A.colours({**K.A.LOOK, **(look or {})})
+    sf, tx = P["surface"], P["text"]
+
+    def line(left=(), right=()):
+        rw = sum(K.A.cols(w) for w, _, _ in right)
+        if rw:
+            rw += 1                                # a column of margin at the right
+        if rw + 1 > width:
+            right, rw = (), 0
+        room = width - rw - (1 if rw else 0)
+        used, cells = 0, []
+        for words, fg, bold in left:
+            if K.A.cols(words) > room - used:      # cut, and say so
+                words = K.A.cut(words, max(0, room - used - 1)) + ("…" if room - used > 0 else "")
+            used += K.A.cols(words)
+            cells.append(K.A.paint(words, fg, sf, bold))
+        cells.append(K.A.paint(" " * max(0, width - rw - used), tx, sf))
+        for words, fg, bold in right:
+            cells.append(K.A.paint(words, fg, sf, bold))
+        if rw:
+            cells.append(K.A.paint(" ", tx, sf))
+        return "".join(cells)
+    return P, line
+
+
+def _fit(head, body, keys, H):
+    out = head + body
+    out = out[:max(0, H - 1)]
+    while len(out) < H - 1:
+        out.append(None)
+    return (out + [keys])[-H:] if H > 0 else []
+
+
+def listing(rows, pick, size, look=None, now=0.0, days=2, older=False, failed=()):
+    """The list of eggs, grouped by project. Returns (lines, hits): size[1] rows of
+    size[0] columns, and {row: index into shown()} for both rows of each egg."""
+    K = ask_mod()
+    W, H = size
+    P, line = _drawer(look, W)
+    sf, tx, mu, ac = P["surface"], P["text"], P["muted"], P["accent"]
+    glyph = ({**K.A.LOOK, **(look or {})}.get("glyphs") or {}).get("egg") or K.A.LOOK["glyphs"]["egg"]
+    eggs = shown(rows, days, now, older)
+    head = line([(" Eggs: %d not hatched" % len(eggs), tx, True)])
+    body, at, spot = [], {}, None                 # spot: the picked egg's first row in BODY
+    for repo, ix in _groups(eggs):
+        body.append(line())
+        body.append(line([(" " + repo, tx, True)], [("%d egg%s" % (len(ix), "" if len(ix) == 1 else "s"), mu, False)]))
+        for i in ix:
+            r, on = eggs[i], i == pick
+            laid = r.get("laid") or 0
+            if on:
+                spot = len(body)
+            at[len(body)] = at[len(body) + 1] = i
+            body.append(line([(" ", tx, False), ("▸" if on else " ", ac, True), (" " + glyph + " ", tx, False),
+                              (r["branch"], tx if on else K.A.mix(sf, tx, 0.75), on)],
+                             [(ago(now - laid) if laid else "", mu, False)]))
+            body.append(line([("      " + r["title"], mu, False)]))
+    if not eggs:
+        body.append(line([(" No new eggs.", mu, False)]))
+    if failed:
+        body.append(line())
+        body.append(line([(" could not read: " + ", ".join(failed), ac, False)]))
+    if not older:
+        old = split(rows, days, now)[1]
+        if old:
+            m = len({r["repo"] for r in old})
+            body.append(line())
+            body.append(line([(" %d older in %d project%s · o shows them" % (len(old), m, "" if m == 1 else "s"), mu, False)]))
+    room = max(0, H - 2)
+    off = 0
+    if spot is not None and len(body) > room:
+        off = max(0, min(spot + 2 - room, len(body) - room))
+        off = min(off, spot)
+    view = body[off:off + room]
+    hits = {1 + b - off: i for b, i in at.items() if off <= b < off + room and 1 + b - off < H - 1}
+    keys = line([(" " + LIST_KEYS, mu, False)])
+    lines = [x if x is not None else line() for x in _fit([head], view, keys, H)]
+    if H < 2:
+        hits = {}
+    return lines, hits
+
+
+def tag_text(path, tag, run=subprocess.run):
+    """{"subject", "body", "trailers"} of the tag TAG in the repo at PATH, or None when
+    it is gone or git fails. One call to git; the signature is cut off."""
+    tag = tag.removeprefix("refs/tags/")
+    try:
+        r = run(["git", "-C", path, "for-each-ref", "--format=%(contents)", "refs/tags/" + tag],
+                capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0 or not (r.stdout or "").strip():
+        return None
+    lines = clean(r.stdout).split("\n")
+    for i, l in enumerate(lines):
+        if l.startswith("-----BEGIN "):
+            lines = lines[:i]
+            break
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    if not lines:
+        return None
+    subject = lines[0].strip()
+    subject = subject[2:] if subject.startswith("# ") else subject
+    rest = "\n".join(lines[1:]).strip()
+    trailers = {}
+    paras = re.split(r"\n[ \t]*\n", rest) if rest else []
+    if paras:
+        last = [l for l in paras[-1].split("\n")]
+        found = [_TRAILER.match(l) for l in last]
+        if all(found):
+            for m in found:
+                trailers.setdefault(m.group(1), m.group(2).strip())
+            paras = paras[:-1]
+    return {"subject": subject, "body": "\n\n".join(paras).strip(), "trailers": trailers}
+
+
+def asks_in(text):
+    """The Message-IDs in TEXT, <...@...>, in order, each once."""
+    out = []
+    for m in _ASK_ID.findall(text or ""):
+        if m not in out:
+            out.append(m)
+    return out
+
+
+def _asks(text):
+    """An egg's asks: its Change trailer's first, then its body's."""
+    if not text:
+        return []
+    out = []
+    for m in asks_in(text["trailers"].get("Change", "")) + asks_in(text["body"]):
+        if m not in out:
+            out.append(m)
+    return out
+
+
+def egg_page(row, text, size, scroll=0, look=None, now=0.0):
+    """One egg's page. Returns (lines, most): size[1] rows of size[0] columns, and the
+    furthest SCROLL can go. TEXT is tag_text()'s answer; None is a gone tag."""
+    K = ask_mod()
+    W, H = size
+    P, line = _drawer(look, W)
+    tx, mu, ac = P["text"], P["muted"], P["accent"]
+
+    def field(label, value, fg=tx, right=""):
+        return line([(" " + label.ljust(10), mu, False), (value, fg, False)], [(right, mu, False)] if right else ())
+
+    head = [line([(" " + row["tag"], tx, True)]), line(),
+            line([(" " + (text["subject"] if text else row["title"]), tx, True)]), line()]
+    laid = row.get("laid") or 0
+    head.append(field("project", row["repo"], right="laid %s ago" % ago(now - laid) if laid else ""))
+    head.append(field("branch", row["branch"], right="commit %s" % row["commit"][:7] if row["commit"] else ""))
+    words = []
+    if text is None:
+        head.append(line([(" gone: hatched or laid again since", ac, False)]))
+    else:
+        head.append(field("by", row.get("by", "")))
+        if "Kind" in text["trailers"]:
+            head.append(field("kind", text["trailers"]["Kind"]))
+        a, b = row.get("approval"), row["branch"]
+        said = {"none": ("none yet", ac), "approved": ("approved", tx),
+                "stale": ("stale: laid again since it was approved", ac)}.get(a, (a or "", tx))
+        head.append(field("approval", *said))
+        b = shlex.quote(b)                         # a ref name may hold ; $ | and backticks
+        home = os.path.expanduser("~")
+        where = row.get("path") or ""
+        head.append(field("in", "~" + where[len(home):] if where.startswith(home + os.sep) else where))
+        if a != "approved":
+            head.append(field("next", "git egg approve %s" % b))
+        head.append(field("next" if a == "approved" else "then", "git egg hatch %s" % b))
+        if text["body"]:
+            head.append(line())
+            words = K.wrapped(text["body"].split("\n"), max(10, W - 2))
+    room = max(0, H - len(head) - 1)
+    most = max(0, len(words) - room)
+    scroll = max(0, min(scroll, most))
+    body = [line([(" " + w, tx, False)]) for w in words[scroll:scroll + room]]
+    keys = line([(" " + ("a its ask   " if _asks(text) else "") + EGG_KEYS, mu, False)])
+    return [x if x is not None else line() for x in _fit(head, body, keys, H)], most
+
+
+class Eggs:
+    """The live page: the list, then one egg; keys, mouse and the loop."""
+
+    def __init__(self, rows, days=2, run=subprocess.run, look=None, call=subprocess.call, failed=()):
+        self.rows, self.days, self.run, self.look, self.call = rows, days, run, look or {}, call
+        self.failed = list(failed)                # the repos whose eggs could not be read
+        self.view, self.pick, self.scroll, self.older, self.text = "list", 0, 0, False, None
+        self.most, self.hits = 0, {}
+        self.at = (0, 0, 0, 0)                    # the box on screen: left, top, cols, rows
+        self.back = []                            # the screen behind, the backdrop
+        self.clock = time.time
+        self.out = None                           # where the terminal is written; sys.stdout
+        self.shown = None                         # the screen last written
+
+    def eggs(self):
+        return shown(self.rows, self.days, self.clock(), self.older)
+
+    def move(self, by):
+        order = _order(self.eggs())
+        if not order:
+            return
+        at = order.index(self.pick) if self.pick in order else 0
+        self.pick = order[max(0, min(len(order) - 1, at + by))]
+
+    def open(self, i):
+        eggs = self.eggs()
+        if not 0 <= i < len(eggs):
+            return
+        self.pick, self.view, self.scroll = i, "egg", 0
+        self.text = tag_text(eggs[i]["path"], eggs[i]["tag"], self.run)
+
+    def roll(self, by):
+        self.scroll = max(0, min(self.most, self.scroll + by))
+
+    def keys(self, data, rows):
+        K = ask_mod()
+        last = 0
+        for m in K.MOUSE.finditer(data):
+            self.typed(data[last:m.start()], rows)
+            last = m.end()
+            b, x, y, press = int(m.group(1)), int(m.group(2)) - 1, int(m.group(3)) - 1, m.group(4) == "M"
+            left, top, w, h = self.at
+            if w and h:
+                if press and not b & 64 and not (left <= x < left + w and top <= y < top + h):
+                    raise K.Close                 # a press on the backdrop
+                y -= top + 1
+            if b & 64:                            # the wheel: the text of an egg, the pick in the list
+                if self.view == "egg":
+                    self.roll(3 if b & 1 else -3)
+                else:
+                    self.move(1 if b & 1 else -1)
+            elif press and b & 67 == 0 and self.view == "list" and y in self.hits:
+                self.open(self.hits[y])
+        self.typed(data[last:], rows)
+
+    def typed(self, words, rows):
+        K = ask_mod()
+        leap = max(1, rows - 12)
+        for ch in K.TOKEN.findall(words):
+            if self.view == "list":
+                if ch in ("q", "\x1b"):
+                    raise K.Close
+                if ch in ("k", "\x1b[A", "\x1bOA"):
+                    self.move(-1)
+                elif ch in ("j", "\x1b[B", "\x1bOB"):
+                    self.move(1)
+                elif ch in ("\r", "\n"):
+                    self.open(self.pick)
+                elif ch == "o":
+                    self.older = not self.older
+                    self.pick = max(0, min(self.pick, len(self.eggs()) - 1))
+            else:
+                if ch in ("q", "\x1b"):
+                    self.view, self.text, self.scroll = "list", None, 0
+                elif ch in (" ", "\x1b[6~"):
+                    self.roll(leap)
+                elif ch in ("b", "\x1b[5~"):
+                    self.roll(-leap)
+                elif ch == "a":
+                    self.ask()
+
+    def ask(self):
+        """Show the egg's ask with sessionview-ask, in this terminal, then come back."""
+        ids = _asks(self.text) if self.view == "egg" else []
+        if not ids:
+            return
+        out = self.out or sys.stdout
+        out.write(LEAVE)
+        out.flush()
+        try:
+            self.call([os.path.join(HERE, "sessionview-ask"), ids[0]])
+        except OSError:
+            pass
+        out.write(ENTER)
+        out.flush()
+        self.shown = None
+
+    def draw(self, size):
+        now, eggs = self.clock(), self.eggs()
+        if self.view == "egg" and 0 <= self.pick < len(eggs):
+            lines, self.most = egg_page(eggs[self.pick], self.text, size, self.scroll, self.look, now)
+            self.scroll = min(self.scroll, self.most)
+            self.hits = {}
+            return lines
+        self.view = "list"
+        lines, self.hits = listing(self.rows, self.pick, size, self.look, now, self.days, self.older, self.failed)
+        return lines
+
+    def seen(self, size):
+        return ask_mod().box(size)[3] - 2
+
+    def frame(self, size):
+        K = ask_mod()
+        self.at = K.box(size)
+        _, _, w, h = self.at
+        return K.screen(self.draw((w - 2, h - 2)), self.back, size, self.look)
+
+    def loop(self, out, fd):
+        import select
+        import shutil
+        self.out, self.shown = out, None
+        while True:
+            ready, _, _ = select.select([fd], [], [], 0.5)
+            size = tuple(shutil.get_terminal_size())
+            if fd in ready:
+                self.keys(os.read(fd, 4096).decode("utf-8", "ignore"), self.seen(size))
+            lines = self.frame(size)
+            if lines != self.shown:
+                self.shown = lines
+                out.write("\x1b[?2026h\x1b[H" + "\r\n".join(lines) + "\x1b[0m\x1b[?2026l")
+                out.flush()
+
+
+def live(rows, days, failed=()):
+    """The page in this terminal until q or Esc in the list, or a press outside it."""
+    import shutil
+    import termios
+    import tty
+    K = ask_mod()
+    cfg = K.settings()
+    looks = cfg.get("agents_looks") if isinstance(cfg.get("agents_looks"), dict) else {}
+    view = Eggs(rows, days, look=looks.get(cfg.get("agents_look")) or {}, failed=failed)
+    size = shutil.get_terminal_size()
+    view.back = K.backdrop(os.environ.get("SESSIONVIEW_ASK_SERVER", ""),
+                           os.environ.get("SESSIONVIEW_ASK_CLIENT", ""), size[0], size[1])
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    tty.setcbreak(fd)
+    sys.stdout.write(ENTER)
+    try:
+        view.loop(sys.stdout, fd)
+    except (K.Close, KeyboardInterrupt):
+        pass
+    finally:
+        sys.stdout.write(LEAVE)
+        sys.stdout.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    return 0
+
+
+def _rows_of(data):
+    """(rows, days, failed) of what --from reads; ValueError when it is not that shape."""
+    days, failed = 2, []
+    if isinstance(data, dict):
+        days = data.get("days", 2)
+        failed = [clean(x) for x in data.get("failed") or [] if isinstance(x, str)] \
+            if isinstance(data.get("failed"), list) else []
+        data = data.get("eggs")
+    if not isinstance(data, list) or not all(isinstance(r, dict) for r in data):
+        raise ValueError("no list of eggs")
+    if not isinstance(days, (int, float)) or isinstance(days, bool):
+        days = 2
+    rows = []
+    for r in data:
+        row = {k: r.get(k, d) for k, d in _ROW.items()}
+        row = {k: (clean(v) if isinstance(v, str) else v) for k, v in row.items()}
+        try:
+            row["laid"] = int(row["laid"] or 0)
+        except (TypeError, ValueError):
+            row["laid"] = 0
+        for k in _ROW:
+            if k != "laid" and not isinstance(row[k], str):
+                row[k] = "" if row[k] is None else clean(str(row[k]))
+        rows.append(row)
+    return rows, days, failed
+
+
+def from_main(argv):
+    """--from FILE [--plain] [--cols N] [--rows N]."""
+    path, flat, size, why = None, False, [80, 40], ""
+    it = iter(argv)
+    for a in it:
+        if a in ("--cols", "--rows"):
+            n = next(it, "")
+            if not n.isdigit() or not int(n):
+                why = "%s needs a number" % a
+                break
+            size[a == "--rows"] = int(n)
+        elif a == "--plain":
+            flat = True
+        elif a.startswith("-") or path is not None:
+            why = "unknown argument '%s'" % a
+            break
+        else:
+            path = a
+    if why or path is None:
+        print("sessionview-eggs: %s; usage: --from FILE [--plain] [--cols N] [--rows N]"
+              % (why or "--from needs a FILE"), file=sys.stderr)
+        return 2
+    try:
+        with open(path, encoding="utf-8") as f:
+            rows, days, failed = _rows_of(json.load(f))
+    except (OSError, ValueError) as e:
+        print("sessionview-eggs: cannot read the eggs from %s: %s" % (path, e), file=sys.stderr)
+        return 1
+    if flat:
+        K = ask_mod()
+        lines, _ = listing(rows, 0, tuple(size), now=time.time(), days=days, failed=failed)
+        for drawn in lines:
+            print(K.A.plain(drawn).rstrip())
+        return 0
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        return live(rows, days, failed)
+    print("sessionview-eggs: the page needs a terminal; --plain prints it once", file=sys.stderr)
+    return 2
+
+
+def _emit(data):
+    print(json.dumps(data), flush=True)
+
+
+def main(argv):
+    if argv and argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    if argv and argv[0] == "--from":
+        return from_main(argv[1:])
+    bad = [a for a in argv[:1] if a not in ("--census", "--follow")] + [a for a in argv[1:] if a.startswith("-")]
+    if not argv or bad:
+        print("sessionview-eggs: %s; usage: --census|--follow [ROOT...] | --from FILE (-h for help)"
+              % ("unknown argument '%s'" % bad[0] if bad else "needs --census, --follow or --from"), file=sys.stderr)
+        return 2
+    roots, cache = argv[1:], {}
+    try:
+        data = census(roots, cache)
+        _emit(data)
+        if argv[0] == "--census":
+            return 0
+        parent = os.getppid()
+        while True:
+            time.sleep(EVERY)
+            if os.getppid() != parent:               # the sidebar is gone: nobody reads this
+                return 0
+            new = census(roots, cache)
+            if new != data:
+                data = new
+                _emit(data)
+    except BrokenPipeError:
+        return 0
+
+
+if __name__ == "__main__":
+    try:
+        rc = main(sys.argv[1:])
+    except KeyboardInterrupt:
+        rc = 130
+    try:
+        sys.stdout.flush()
+    except (BrokenPipeError, ValueError):
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    sys.exit(rc)

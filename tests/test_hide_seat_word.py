@@ -73,6 +73,7 @@ class Helper(unittest.TestCase):
         self.assertFalse(got["h"])
 
 
+@support.needs_host
 class Render(unittest.TestCase):
     """render_base() on a private tmux: which agent rows it draws, local
     (from the `session` shim) and remote (a host in REMOTE), for a hide
@@ -115,9 +116,9 @@ class Render(unittest.TestCase):
         remote = {
             "agents": [row(*REMOTE[n], agent=n, name=n, idle_s=60, tmux_pane=f"%r{i}")
                        for i, n in enumerate(names)],
-            "sessions": [["far-proj", "1", "0"]],
-            "p2s": {f"%r{i}": "far-proj" for i in range(len(names))},
-            "p2w": {f"%r{i}": "w" for i in range(len(names))},
+            "sessions": [["default", "far-proj", "1", "0"]],
+            "p2s": {f"default:%r{i}": "far-proj" for i in range(len(names))},
+            "p2w": {f"default:%r{i}": "w" for i in range(len(names))},
             "ok": True, "err": ""}
         got = pure(self.env, f"""
             import time

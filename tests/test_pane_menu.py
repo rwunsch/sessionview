@@ -48,6 +48,7 @@ def else_branch(cmd):
     return cmd[len(WRAP) + 2:-2]
 
 
+@support.needs_host
 class Helper(unittest.TestCase):
     """T4: the helper on one private server, started -f /dev/null so stock is
     the baseline, with a second stock server to compare against."""
@@ -173,6 +174,7 @@ class Helper(unittest.TestCase):
         self.assertEqual(self.assertWraps(before), "display-message mine")
 
 
+@support.needs_host
 class FrameLaunch(HijackCase):
     """T5: the real frame, outside tmux, in a pane of the driver server, with
     a private inner server and a private frame server, in a scratch HOME (no

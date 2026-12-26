@@ -105,6 +105,7 @@ def project_rows(lines, store):
     return out
 
 
+@support.needs_host
 class Case4ResolveAndHide(ViewBase):
     """§6 case 4: `tmux-sidebar --once` viewing fx-legacy, one row per line of
     §3's table. Exactly the resolved session is hidden; nothing else ever is."""
@@ -152,6 +153,7 @@ class Case5aFunctions(ViewBase):
     session_items() without the store project, and the store row selected
     while the client is on its session."""
 
+    @support.needs_host
     def test_store_session_for_each_set(self):
         self.place("fx-legacy")
         want = {
@@ -202,6 +204,7 @@ class Case5aFunctions(ViewBase):
         self.assertEqual(out["p"], "store")
         self.assertNotIn("store", out["items"])
 
+    @support.needs_host
     def test_store_row_selected_when_on_its_session(self):
         self.place("fx-legacy")
         self.sessions("store", "alpha")
@@ -268,6 +271,7 @@ class Case5bSwitchStoreMenu(ViewBase):
         self.assertEqual(out["after_key"], [["fx-named"], None])
         self.assertEqual(out["after_click"], [["fx-named", "fx-corp"], None])
 
+    @support.needs_host
     def test_a_pick_opens_the_store_as_the_name_does(self):
         """End to end: picking a DOWN store boots it through tm and jumps to
         its store session - open_store's whole path, not a view change."""
@@ -305,6 +309,7 @@ class Case5bSwitchStoreMenu(ViewBase):
         self.assertEqual(out["items"], [["tm store list failed (rc 1)", "", False]])
         self.assertTrue(out["still"])
 
+    @support.needs_host
     def test_s_opens_the_modal_over_an_unchanged_sidebar(self):
         self.place("fx-legacy")
         self.sessions("store", "alpha")
@@ -333,6 +338,7 @@ class Case5bSwitchStoreMenu(ViewBase):
         self.assertFalse(out["has_mode"], 'MODE = "stores" is retired (Q4)')
 
 
+@support.needs_host
 class Case5dStoreRowClick(ViewBase):
     """§6 case 5d (design §5): the click dispatcher on the store row, fed the
     row's real target from render_base. Left on the name opens the store;
@@ -380,6 +386,7 @@ class Case5cOpenStore(ViewBase):
     def open(self, name):
         return self.harness(f"NAME = {name!r}\n" + textwrap.dedent(self.RUN))
 
+    @support.needs_host
     def test_a_down_store_is_booted_by_tm_and_lands_on_tasks(self):
         self.place("fx-named")
         self.assertFalse(self.pt.alive())
@@ -397,6 +404,7 @@ class Case5cOpenStore(ViewBase):
         self.assertEqual(env.stdout.strip(), "TASKMASTER_STORE=fx-named")
         self.assertEqual(self.pt.sessions(), ["fx-named"], "no store session may be made")
 
+    @support.needs_host
     def test_a_live_store_opens_the_legacy_session_and_is_not_booted(self):
         self.place("fx-legacy", live=True)
         self.sessions("store", "alpha")
@@ -411,6 +419,7 @@ class Case5cOpenStore(ViewBase):
         self.assertEqual(next(n for _, n, a in self.pt.windows("store") if a), "work",
                          "an existing session keeps its current window (Q8)")
 
+    @support.needs_host
     def test_a_live_server_without_either_session_creates_the_identity(self):
         self.place("fx-corp", live=True)
         self.sessions("alpha")

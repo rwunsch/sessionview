@@ -97,6 +97,7 @@ class UserMailTool(unittest.TestCase):
             time.sleep(0.1)
 
     # -- §6 case 1 ---------------------------------------------------------------
+    @support.needs_host
     def test_1_create(self):
         self.shim("neomutt")
         quiet_shell(self.pt, self.env)
@@ -110,6 +111,7 @@ class UserMailTool(unittest.TestCase):
         # typed as is: no -R, no -F, no rc of ours - the user's own config (Q2)
         self.assertEqual(self.typed(), ["neomutt "])
 
+    @support.needs_host
     def test_1b_the_command_is_the_users_verbatim(self):
         self.shim("neomutt")
         self.config(user_mail_command="neomutt -F ~/elsewhere -e 'set x'")
@@ -118,6 +120,7 @@ class UserMailTool(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.typed(), [f"neomutt -F {self.home}/elsewhere -e set x"])
 
+    @support.needs_host
     def test_1c_flags_override_the_config(self):
         self.shim("neomutt")
         quiet_shell(self.pt, self.env)
@@ -129,6 +132,7 @@ class UserMailTool(unittest.TestCase):
         self.assertEqual([n for _, n, _ in self.pt.windows("inbox")], ["mail"])
 
     # -- §6 case 2 ---------------------------------------------------------------
+    @support.needs_host
     def test_2_idempotent(self):
         self.shim("neomutt")
         quiet_shell(self.pt, self.env)
@@ -143,6 +147,7 @@ class UserMailTool(unittest.TestCase):
         self.assertEqual(self.typed(want=2, wait=0), ["neomutt "], "the command was typed twice")
 
     # -- §6 case 3 ---------------------------------------------------------------
+    @support.needs_host
     def test_3_an_existing_session_is_kept_as_it_is(self):
         self.shim("neomutt")
         quiet_shell(self.pt, self.env)
@@ -155,6 +160,7 @@ class UserMailTool(unittest.TestCase):
         self.assertEqual(self.typed(wait=0), [], "typed into a session it did not make")
 
     # -- §6 case 4 ---------------------------------------------------------------
+    @support.needs_host
     def test_4_mutt_stands_in_for_a_missing_neomutt(self):
         self.shim("mutt")
         quiet_shell(self.pt, self.env)
@@ -163,6 +169,7 @@ class UserMailTool(unittest.TestCase):
         self.assertEqual([n for _, n, _ in self.pt.windows("mail")], ["mail"])
         self.assertEqual(self.typed(), ["mutt "])
 
+    @support.needs_host
     def test_4b_neither_is_refused_and_nothing_is_made(self):
         quiet_shell(self.pt, self.env)
         r = self.usermail()
@@ -171,6 +178,7 @@ class UserMailTool(unittest.TestCase):
         self.assertEqual(r.stdout, "")
         self.assertEqual(self.pt.sessions(), ["keep"])
 
+    @support.needs_host
     def test_4c_another_command_has_no_fallback(self):
         self.shim("mutt")
         self.config(user_mail_command="svt-no-such-mailer")
@@ -181,6 +189,7 @@ class UserMailTool(unittest.TestCase):
         self.assertEqual(self.pt.sessions(), ["keep"])
 
     # -- §6 case 5 ---------------------------------------------------------------
+    @support.needs_host
     def test_5_empty_command_is_refused_and_nothing_is_made(self):
         self.shim("neomutt")
         self.config(user_mail_command="")
@@ -239,6 +248,7 @@ class UserMailRow(ViewBase):
         with open(self.cfg, "w") as f:
             json.dump(dict({"user_mail_socket": self.pt.sock}, **keys), f)
 
+    @support.needs_host
     def test_7_the_row_sits_between_brand_and_store_and_hides_its_session(self):
         self.config()
         self.sessions("mail", "alpha")
@@ -250,6 +260,7 @@ class UserMailRow(ViewBase):
         self.assertEqual(lines[brand + 1].strip(), "", "the air under the brand is kept")
         self.assertEqual(project_rows(lines, "fx-legacy"), ["alpha"], lines)
 
+    @support.needs_host
     def test_7b_only_that_session_on_that_server_is_hidden(self):
         self.config(user_mail_socket=f"sv-test-elsewhere-{os.getpid()}")
         self.sessions("mail", "alpha")
@@ -257,6 +268,7 @@ class UserMailRow(ViewBase):
         self.assertIn("✉ mail", [line.strip() for line in lines])
         self.assertEqual(sorted(project_rows(lines, "fx-legacy")), ["alpha", "mail"])
 
+    @support.needs_host
     def test_7c_no_command_no_row_and_the_session_is_a_project_again(self):
         for cmd in ("", "svt-no-such-mailer"):
             with self.subTest(command=cmd):
@@ -267,6 +279,7 @@ class UserMailRow(ViewBase):
                 self.assertNotIn("✉ mail", [line.strip() for line in lines])
                 self.assertEqual(sorted(project_rows(lines, "fx-legacy")), ["alpha", "mail"])
 
+    @support.needs_host
     def test_7d_selected_while_the_client_is_on_it(self):
         self.config()
         self.sessions("mail", "alpha")
@@ -291,6 +304,7 @@ class UserMailRow(ViewBase):
         OUT.update(jumps=calls, prompt=m.PROMPT)
     '''
 
+    @support.needs_host
     def test_7e_a_click_finds_or_creates_then_jumps(self):
         mark = os.path.join(self.home, "typed.log")
         mailer = os.path.join(self.fx.bin, "svt-mailer")
@@ -308,6 +322,7 @@ class UserMailRow(ViewBase):
         self.assertEqual(out["jumps"], [["xsession", [self.pt.sock, "mail"]]])
         self.assertEqual([n for _, n, _ in self.pt.windows("mail")], ["mail"])
 
+    @support.needs_host
     def test_7f_a_refusal_is_a_note_and_nothing_moves(self):
         self.config(user_mail_socket=f"sv-test-down-{os.getpid()}")
         self.sessions("alpha")

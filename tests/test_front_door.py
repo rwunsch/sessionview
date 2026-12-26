@@ -19,11 +19,13 @@ binding in tmux/frame.conf) keep calling the tools by path; that is pinned
 here too, so a later tidy-up does not route them through the front door.
 """
 import contextlib
+import importlib.util
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 from tests import support
@@ -132,6 +134,7 @@ class CheckoutFrontDoor(unittest.TestCase):
                     self.assertIn(needle, f.read())
 
 
+@support.needs_host
 @unittest.skipUnless(shutil.which("uv"), UV_SKIP)
 class WheelFrontDoor(unittest.TestCase):
     """A wheel built from this checkout, installed into a scratch venv: the
@@ -210,6 +213,84 @@ class WheelFrontDoor(unittest.TestCase):
         r = self.run_installed("sidebar-toggle", "--help")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("sessionview sidebar-toggle", r.stdout)
+
+
+@support.needs_host
+@unittest.skipUnless(shutil.which("uv"), UV_SKIP)
+class EditableFrontDoor(unittest.TestCase):
+    """This checkout installed editable into a scratch venv, as `uv tool
+    install -e .` does. That builds no _data/, so the console script must
+    find the tools in the checkout itself."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory(prefix="sessionview-editable-")
+        base = cls._tmp.name
+        benv = {k: v for k, v in os.environ.items() if not k.startswith(("SESSIONVIEW_", "VIRTUAL_ENV"))}
+        cls.venv = os.path.join(base, "venv")
+        for argv in (["uv", "venv", "-q", "--python", sys.executable, cls.venv],
+                     ["uv", "pip", "install", "-q", "--python", os.path.join(cls.venv, "bin", "python"),
+                      "-e", support.REPO]):
+            r = subprocess.run(argv, env=benv, capture_output=True, text=True, timeout=300, cwd=base)
+            if r.returncode != 0:
+                cls._tmp.cleanup()
+                raise AssertionError(f"{' '.join(argv)} failed:\n{r.stderr}")
+        cls.script = os.path.join(cls.venv, "bin", "sessionview")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    run_installed = WheelFrontDoor.run_installed
+
+    def test_the_tools_are_the_checkouts(self):
+        # bin/sessionview reads the version from SESSIONVIEW_ROOT's
+        # pyproject.toml, which only the checkout has.
+        with open(os.path.join(support.REPO, "pyproject.toml"), "rb") as f:
+            version = tomllib.load(f)["project"]["version"]
+        r = self.run_installed("--version")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, f"sessionview {version}\n")
+
+    def test_sessionview_from_prints_the_env_name(self):
+        r = self.run_installed("from", SESSIONVIEW_FROM="x")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "x\n")
+
+    def test_config_is_a_verb(self):
+        r = self.run_installed("config", "--help")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("sessionview config", r.stdout)
+
+
+class DataFolder(unittest.TestCase):
+    """Where the console script looks for its tools, read from a copy of the
+    package placed as a checkout's src/sessionview is."""
+
+    def data(self, checkout_has_bin, has_data):
+        with tempfile.TemporaryDirectory() as root:
+            pkg = os.path.join(root, "src", "sessionview")
+            os.makedirs(pkg)
+            shutil.copy(os.path.join(support.REPO, "src", "sessionview", "__init__.py"), pkg)
+            if has_data:
+                os.makedirs(os.path.join(pkg, "_data"))
+            if checkout_has_bin:
+                os.makedirs(os.path.join(root, "bin"))
+                open(os.path.join(root, "bin", "sessionview"), "w").close()
+            spec = importlib.util.spec_from_file_location("sv_copy", os.path.join(pkg, "__init__.py"))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            real = os.path.realpath(root)
+            return os.path.relpath(str(mod.DATA), real)
+
+    def test_a_wheel_uses_its_data(self):
+        self.assertEqual(self.data(checkout_has_bin=True, has_data=True), "src/sessionview/_data")
+
+    def test_an_editable_install_uses_the_checkout(self):
+        self.assertEqual(self.data(checkout_has_bin=True, has_data=False), ".")
+
+    def test_no_data_and_no_checkout_names_the_missing_data(self):
+        self.assertEqual(self.data(checkout_has_bin=False, has_data=False), "src/sessionview/_data")
 
 
 if __name__ == "__main__":

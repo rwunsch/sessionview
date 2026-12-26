@@ -29,6 +29,7 @@ def label(i):
     return f"gapagent{i:02d}"
 
 
+@support.needs_host
 class AgentGapCount(unittest.TestCase):
 
     def setUp(self):

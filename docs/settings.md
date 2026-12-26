@@ -30,6 +30,17 @@ Each table below gives a key's type, its default and what it does.
 
 | Key | Type | Default | What it does |
 | --- | --- | --- | --- |
+| `sidebar` | string | `"classic"` | Which sidebar the frame runs. `classic`: projects, seats, mail and remote hosts. `agents`: one realm at a time, its agents grouped by what they need. Set it, then press `q` in the sidebar. |
+| `agents_view` | string | `"inbox"` | The agents sidebar: which of `agents_views` it shows. `v` in that sidebar steps to the next. |
+| `agents_views` | object | five views | The agents sidebar's views by name: `inbox`, `work`, `spaces`, `dense`, `roomy`. `work` draws, under each agent, the root ask it serves, that root's stage and whose turn, then the step in hand. Each lists `sections` (`realm`, `agents`, `spaces`, `census`, `find`) and says what is shown, never how it is drawn. |
+| `agents_look` | string | `"ink"` | The agents sidebar: which of `agents_looks` colours it. `1`-`9` in that sidebar pick one. |
+| `agents_looks` | object | four looks | The agents sidebar's colours by name: `ink`, `terminal`, `ember`, `paper`. Each sets `surface`, `text`, `muted`, `line`, `blocked`, `error`, `working`, `done` and `accent`. |
+| `agents_you` | string | `""` | The agents sidebar: your own name as the asks know it. In the `work` view, a turn that is yours is drawn in the accent colour. |
+| `agents_dense` | boolean | `false` | The agents sidebar: no blank rows between groups. `d` flips it. |
+| `agents_corners` | string | `"notch"` | The agents sidebar: how your own row is marked: `notch`, `outline`, `square` or `soft` (a Nerd Font). `c` steps through them. |
+| `agents_pills` | boolean | `false` | The agents sidebar: counts in a rounded chip (a Nerd Font). `r` flips it. |
+| `agents_eggs_roots` | list | `[]` | The agents sidebar: folders whose repos are looked in for eggs (branches tagged ready to merge). None: no chip, no process. The look costs three small git runs every 30 s for each repo that holds an egg tag. |
+| `agents_eggs_days` | integer | `2` | The agents sidebar: how many days an egg counts as new. |
 | `width` | integer | `34` | Sidebar width in columns. A drag on the border writes it. |
 | `fit` | string | `"fixed"` | `fixed`: `width` columns. `auto`: the widest row plus one, between `width_min` and `width_max`. `narrow`: the names only. `focus`: narrow until the sidebar has focus. |
 | `width_min` | integer | `20` | The narrowest `fit: auto` goes. |
@@ -53,9 +64,10 @@ Each table below gives a key's type, its default and what it does.
 | `project_two_line` | boolean | `false` | Every project gets its second line. |
 | `project_expand_selected` | boolean | `false` | The selected project gets its second line. |
 | `project_gap` | integer | `0` | Blank rows between projects. |
-| `ready_glyph` | string | `"🥚"` | The glyph of the `{ready}` field: unmerged `ready/*` tags. |
-| `ready_format` | string | `"{n}{glyph}"` | The `{ready}` field. `"{glyph}"` hides the count. |
+| `ready_glyph` | string | `"🥚"` | The glyph of the `{ready}` field: the project's open eggs, as `git egg tags --local --open` lists them. |
+| `ready_format` | string | `"{n}{glyph}"` | The `{ready}` field: `3🥚` for three open eggs; empty for none, and when git has no `git egg` at all; `?🥚` when it cannot tell (no default branch to measure against, or a `git egg` that fails). `"{glyph}"` hides the count. |
 | `ready_window` | string | `"git"` | The tab a click on the ready badge opens. `""`: no click action. |
+| `console_height` | string | `"20"` | How tall a console (the git tab's shell under lazygit) opens when you click into it: `"N"` lines (2-200) or `"N%"` of the window (10-90). A click only ever grows it. In bash 4.4+ it then fits each command (up to two-thirds of the window, or this when taller), and a click back in restores that fit. A bad value is named on stderr and 20 is used. Open tabs take a new value at `sessionview console rehook`. |
 | `store_format` | string | `" {store}"` | The store row. |
 | `mid_format` | string | `" +"` | The row between projects and agents; a click opens a new session. |
 | `picker_order` | string | `"recent"` | The new-session picker's order: `recent` or `alpha`. |

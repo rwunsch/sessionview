@@ -125,6 +125,7 @@ class OneStoreHasNoBox(ProjectMailBase):
         self.assertEqual(self.listed("store", "fx-corp").get("messages"),
                          f"{CMD} store --store fx-corp")
 
+    @support.needs_host
     @unittest.skipUnless(support.have_tmux(), support.TMUX_SKIP)
     def test_on_a_private_server(self):
         """A real create on the private socket: fx-legacy's `store` session is
@@ -138,6 +139,7 @@ class OneStoreHasNoBox(ProjectMailBase):
         self.assertEqual(r.returncode, 3, r.stderr)
         self.assertNotIn("messages", [n for _, n, _ in self.pt.windows("store")])
 
+    @support.needs_host
     @unittest.skipUnless(support.have_tmux(), support.TMUX_SKIP)
     def test_on_a_private_server_with_a_box(self):
         r = self.project("store", self.fx.path("fx-corp"))

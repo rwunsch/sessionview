@@ -1,0 +1,1170 @@
+#!/bin/sh
+''':'
+# Started by sh: re-run this file with a Python 3.11 or newer. The rest of
+# the file is Python; to Python, these lines are one string. Stdlib only.
+# -h/--help and every argument are checked here, in sh, before any Python
+# runs: a bad argument is exit 2, the usage on stderr, nothing asked of tmux.
+usage() { cat <<'USAGE'
+sessionview-agents - the agents sidebar: one realm, agents by what they need.
+
+usage: sessionview agents
+       sessionview agents --snapshot FILE [--cols N] [--rows N] [--plain]
+
+With no argument it is the sidebar: it follows `sessionview panes --follow
+--full`, draws again when that changes, and takes the mouse. A click on an
+agent or a space shows it in this frame's own terminal (the tty the file
+in $SESSIONVIEW_PIN names) and in no other; with no pin a click moves
+nothing. A click on the ask or the work under an agent opens that ask's
+page (sessionview ask) in a popup over the frame: the root it serves and
+the chain down to it; q or Esc closes it.
+Click the realm's name for the other realms. / (or a click on
+"Find a project") opens the finder: type part of a project's name, Enter
+or a click opens it, making its session first when it has none; Esc
+closes. Keys: v the next
+view, 1-9 a look, d dense rows, c how your own row is marked, r rounded
+counts; each is kept in your settings (agents_view, agents_look,
+agents_dense, agents_corners, agents_pills). q reloads (exit 0), Q quits
+(exit 3).
+
+  --snapshot FILE  draw one frame of a saved feed line (the JSON that
+                   `sessionview panes --once --full` prints) and exit
+  --cols N         that frame's width in columns (default 38)
+  --rows N         its height in rows (default 40)
+  --plain          text only, no colour
+
+The frame, top to bottom: the realm (one at a time; the others sit behind
+its title); the agents, grouped Needs you, Working, Waiting, Free, each by
+name with the ask it has claimed under it; the realm's spaces (its tmux
+sessions); a count of agents by state; the finder's row. An agent that
+has stopped is Waiting when it holds an ask and Free when it holds none.
+
+WHAT is shown is a recipe (sections, grouping, row fields); HOW it is
+drawn is this file and a look (colours, glyphs).
+USAGE
+}
+refuse() { echo "sessionview-agents: $1" >&2; usage >&2; exit 2; }
+prev=""; snap=""
+for a in "$@"; do
+  case "$prev" in
+    --snapshot) [ -n "$a" ] || refuse "--snapshot needs a file"; snap="$a"; prev=""; continue;;
+    --cols|--rows)
+      case "$a" in ""|*[!0-9]*) refuse "$prev needs a number";; esac
+      prev=""; continue;;
+  esac
+  case "$a" in
+    -h|--help) usage; exit 0;;
+    --snapshot|--cols|--rows) prev="$a";;
+    --plain) ;;
+    *) refuse "unknown argument '$a'";;
+  esac
+done
+[ -z "$prev" ] || refuse "$prev needs a value"
+if [ -z "$snap" ] && [ $# -gt 0 ]; then refuse "--cols, --rows and --plain go with --snapshot FILE"; fi
+[ -n "${SESSIONVIEW_PYTHON:-}" ] && exec "$SESSIONVIEW_PYTHON" "$0" "$@"
+for p in python3.14 python3.13 python3.12 python3.11 python3; do
+  command -v "$p" >/dev/null 2>&1 || continue
+  "$p" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null && exec "$p" "$0" "$@"
+done
+echo "sessionview-agents: needs Python 3.11 or newer and found none on PATH (macOS ships 3.9)." >&2
+exit 1
+':'''
+__doc__ = """sessionview-agents: the agents sidebar.
+
+frame() is pure: a feed snapshot, a recipe, a look and where the frame's
+client is go in; the rows and what a click on each row means come out. It
+calls nothing, so every rule of the view is a test on a fixture.
+jump_argv() is pure too: it says which tmux commands a click runs. Bar is
+the live part: the feed, the mouse and the terminal. The sh above checked
+the arguments.
+"""
+import json
+import math
+import os
+import queue
+import re
+import select
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import textwrap
+import threading
+import time
+import tty
+import unicodedata
+
+# How an agent stands. A stopped agent's meaning hangs on its ask: with one
+# it is waiting on something, with none it is free. (The feed's word "done"
+# means only that its turn ended, never that its ask is done.)
+STAGES = ("needs", "working", "waiting", "free")
+STAGE_LABEL = {"needs": "Needs you", "working": "Working", "waiting": "Waiting", "free": "Free"}
+
+LOOK = {  # Ink & Seal: warm near-black, gold kept for where you are
+    "deep": "#0d1117", "surface": "#161b22", "raised": "#232b36", "text": "#e6edf3",
+    "muted": "#8b949e", "line": "#30363d", "blocked": "#D44638", "error": "#E8B90F",
+    "working": "#58a6ff", "done": "#3fb950", "accent": "#E8B90F",
+    "glyphs": {"needs": "▲", "working": "●", "waiting": "◉", "free": "○", "egg": "🥚"},
+    # How rows are drawn, apart from colour. dense: no blank rows. corner: how the
+    # row this frame is on is marked. pills: counts sit in a rounded chip, which
+    # needs a font with the powerline round caps (a Nerd Font).
+    "dense": False, "corner": "notch", "pills": False,
+}
+CORNERS = ("notch", "soft", "square", "outline")
+CAP_L, CAP_R = "\ue0b6", "\ue0b4"                  # the round caps; private-use, so a Nerd Font
+
+RECIPE = {
+    "sections": [
+        {"kind": "realm"},
+        {"kind": "agents", "group": "stage", "row": ["name", "ctx"], "second": "ask", "idle": True},
+        {"kind": "spaces", "title": "Spaces"},
+        {"kind": "census"},
+        {"kind": "find"},
+    ]
+}
+
+# What a recipe may say. Anything else draws one note row and is ignored, so
+# a recipe can change WHAT is shown and never how it is drawn.
+KINDS = {
+    "realm": set(),
+    "agents": {"title", "group", "row", "second", "meter", "roomy", "idle"},
+    "spaces": {"title"},
+    "census": set(),
+    "find": set(),
+}
+GROUPS = ("stage", "space", "none")
+FIELDS = ("name", "ask", "root", "stage", "space", "ctx")
+
+SUFFIX = re.compile(r"-[0-9a-f]{2,4}$")
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def stage(seat):
+    """needs, working, waiting or free: the state, and for a stopped seat its ask."""
+    if seat.get("state") == "blocked":
+        return "needs"
+    if seat.get("state") == "working":
+        return "working"
+    return "waiting" if seat.get("ask") else "free"
+
+
+def age(seconds):
+    s = max(0, int(seconds or 0))
+    if s < 60:
+        return "now"
+    return "%dm" % (s // 60) if s < 3600 else "%dh" % (s // 3600)
+
+
+def realms_of(snap):
+    """{label: {"servers": set, "spaces": [{name, server, seats}]}} for the servers that
+    carry a realm label; a server with none is not a realm and is left out."""
+    label = {x["name"]: x["label"] for x in snap.get("servers", []) if x.get("label")}
+    seats = [s for projects in snap.get("realms", {}).values() for p in projects for s in p.get("seats", [])]
+    out = {}
+    for ss in snap.get("sessions", []):
+        lab = label.get(ss.get("server"))
+        if not lab:
+            continue
+        realm = out.setdefault(lab, {"servers": set(), "spaces": []})
+        realm["servers"].add(ss["server"])
+        realm["spaces"].append({"name": ss["name"], "server": ss["server"], "seats": [
+            s for s in seats if s.get("server") == ss["server"] and s.get("session") == ss["name"]]})
+    return out
+
+
+def pick_realm(realms, focus=("", "", ""), held=None, last=None):
+    """The one realm to show: a pick the user holds, else the realm of the server the
+    frame's client is on, else the one shown last, else the first."""
+    here = next((k for k, r in realms.items() if focus[0] in r["servers"]), None)
+    want = held or here or last
+    return want if want in realms else next(iter(realms), None)
+
+
+def check(recipe):
+    """The notes a recipe earns: one per unknown kind, key, group or field."""
+    notes = []
+    for sec in recipe.get("sections", []):
+        kind = sec.get("kind")
+        if kind not in KINDS:
+            notes.append("recipe: no section kind '%s'" % kind)
+            continue
+        for key in sec:
+            if key != "kind" and key not in KINDS[kind]:
+                notes.append("recipe: %s has no key '%s'" % (kind, key))
+        if kind == "agents":
+            if sec.get("group", "stage") not in GROUPS:
+                notes.append("recipe: no group '%s'" % sec.get("group"))
+            notes += ["recipe: no row field '%s'" % f for f in sec.get("row", []) if f not in FIELDS]
+    return notes
+
+
+def hx(s):
+    s = s.lstrip("#")
+    return tuple(int(s[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def mix(a, b, t):
+    return tuple(a[i] + (b[i] - a[i]) * t for i in range(3))
+
+
+def colours(look):
+    """A look's colours as RGB; one that is missing or cannot be read is the default's."""
+    out = {}
+    for key, default in LOOK.items():
+        if isinstance(default, str) and default.startswith("#"):
+            try:
+                out[key] = hx(str(look.get(key, default)))
+            except ValueError:
+                out[key] = hx(default)
+    return out
+
+
+def cols(text):
+    """The columns TEXT takes on screen: two for a wide character (CJK, most emoji), none
+    for a combining mark, one for the rest."""
+    return sum(0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+               for ch in text)
+
+
+def cut(text, room):
+    """The start of TEXT that fits in ROOM columns."""
+    used, out = 0, []
+    for ch in text:
+        used += cols(ch)
+        if used > room:
+            break
+        out.append(ch)
+    return "".join(out)
+
+
+def paint(text, fg, bg, bold=False):
+    return "\x1b[0;%s38;2;%d;%d;%d;48;2;%d;%d;%dm%s" % (
+        "1;" if bold else "", *[int(round(x)) for x in fg], *[int(round(x)) for x in bg], text)
+
+
+def plain(line):
+    """A drawn row's text, colour removed."""
+    return ANSI.sub("", line)
+
+
+def egg_count(rows, days, now):
+    """(new, old): an egg is old when it was laid more than DAYS days before NOW, or never said."""
+    new = old = 0
+    for row in rows or []:
+        laid = row.get("laid") if isinstance(row, dict) else 0
+        if not isinstance(laid, (int, float)) or isinstance(laid, bool) or laid <= 0 or now - laid > days * 86400:
+            old += 1
+        else:
+            new += 1
+    return new, old
+
+
+def frame(snap, recipe=None, look=None, focus=("", "", ""), size=(38, 40), now=0.0, ui=None):
+    """Draw one frame. Returns (lines, hits): `size[1]` rows of `size[0]` columns each, and
+    {row: key} for what a click there means: ("title",), ("realm", NAME),
+    ("space", SERVER, SESSION), ("agent", SERVER, SESSION, PANE), ("ask", ID),
+    ("find",) for the finder's own row, or ("project", N) for its Nth match.
+
+    focus is (server, session, pane) of the frame's client: its rows carry the bar.
+    ui holds what the user has done: realm (a held pick), last (the realm shown
+    before), menu (the other realms are open), hover (a key), titles ({ask id: its
+    title}), ctx ({(server, pane): percent}), you (the name whose turn is lit in
+    second: work: the person at this sidebar), note (one line above the foot),
+    t (seconds, for the working glyph's breath) and finder (the open finder:
+    {query, pick, rows: [{name, store}]}, drawn as a box over the lower rows)."""
+    recipe, ui = recipe or RECIPE, ui or {}
+    look = {**LOOK, **(look or {})}
+    P = colours(look)
+    dense, pills = bool(look.get("dense")), bool(look.get("pills"))
+    corner = look.get("corner") if look.get("corner") in CORNERS else "notch"
+    G = {**LOOK["glyphs"], **look.get("glyphs", {})}
+    W, H = size
+    sf, tx, mu = P["surface"], P["text"], P["muted"]
+    hover, titles, ctx = ui.get("hover"), ui.get("titles", {}), ui.get("ctx", {})
+    out, hits = [], {}
+
+    realms = realms_of(snap)
+    shown = pick_realm(realms, focus, ui.get("realm"), ui.get("last"))
+    cur = realms.get(shown, {"servers": set(), "spaces": []})
+    seats = [dict(s, space=sp["name"]) for sp in cur["spaces"] for s in sp["seats"]]
+    bases = [SUFFIX.sub("", s["name"]) for s in seats]
+
+    def short(seat):                              # wren-18 reads wren while it is the only wren
+        base = SUFFIX.sub("", seat["name"])
+        return base if bases.count(base) == 1 else seat["name"]
+
+    def tally(some):
+        return {k: sum(1 for s in some if stage(s) == k) for k in STAGES}
+
+    def chips(count, dim=1.0):                    # ▲1 ●2 ◉1: a count per stage that has any
+        col = {"needs": P["blocked"], "working": P["working"], "waiting": P["done"]}
+        return [(" %s%d" % (G[k], count[k]), mix(sf, col[k], dim), False) for k in col if count[k]]
+
+    def line(segs, key=None, bar=False, right=(), chip=False):
+        bg = mix(sf, tx, 0.07) if key is not None and key == hover else sf
+        band = bar and corner in ("soft", "square")
+        if band:                                  # the row this frame is on, as a band of the accent
+            bg = mix(sf, P["accent"], 0.16)
+        if chip and pills and right:              # counts in a rounded chip; never an age
+            pb = mix(sf, tx, 0.10)
+            right = [(CAP_L, pb, False, bg)] + [(g[0], g[1], g[2], pb) for g in right] + [(CAP_R, pb, False, bg)]
+        room = W - 2 - sum(cols(g[0]) for g in right)
+        body, n = [], 0
+        for g in segs:                            # the left side is cut, never the right; in columns,
+            text = g[0]                           # so a wide character cannot push the right side out
+            if n + cols(text) > room:
+                text = cut(text, max(0, room - n - 1)) + ("…" if room - n > 0 else "")
+            n += cols(text)
+            body.append(paint(text, g[1], g[3] if len(g) > 3 else bg, g[2]))
+            if n >= room:
+                break
+        if not bar or corner == "square":
+            edge = paint(" ", bg, bg)
+        elif corner == "soft":
+            edge = paint(CAP_L, bg, sf)
+        else:
+            edge = paint("│" if corner == "outline" else "▎", P["accent"], bg)
+        hits[len(out)] = key
+        out.append(edge + "".join(body) + paint(" " * max(0, room - n), bg, bg)
+                   + "".join(paint(g[0], g[1], g[3] if len(g) > 3 else bg, g[2]) for g in right)
+                   + paint(" ", bg, bg))
+
+    def gap():
+        if not dense:
+            line([])
+
+    def head(text, col=None):
+        line([(" " + text, col or mix(sf, mu, 0.85), False)])
+
+    def agent(seat, sec):
+        sg = stage(seat)
+        here = bool(seat.get("pane")) and (seat.get("server"), seat.get("pane")) == (focus[0], focus[2])
+        gcol = {"needs": P["blocked"], "working": P["working"], "waiting": P["done"], "free": mu}[sg]
+        if sg == "working":                       # a slow breath: working reads as alive
+            gcol = mix(gcol, sf, 0.35 * (0.5 - 0.5 * math.cos(2 * math.pi * ui.get("t", 0.0) / 2.4)))
+        ncol = mix(tx, mu, 0.55) if sg == "free" else tx
+        ask = titles.get(seat.get("ask") or "", "")
+        key = ("agent", seat.get("server"), seat.get("session"), seat.get("pane"))
+        row = sec.get("row", ["name"])
+        segs = [(" " + G[sg] + " ", gcol, False), (short(seat), ncol, sg in ("needs", "working"))]
+        if "ask" in row and ask:
+            segs.append(("  " + ask, mix(sf, mu, 0.9), False))
+        root, at = seat.get("ask_root_title") or "", seat.get("ask_stage") or ""
+        whose = seat.get("ask_stage_whose") or ""
+        if "root" in row and root:
+            segs.append(("  " + root, mix(sf, mu, 0.9), False))
+        if "stage" in row and at:
+            segs.append(("  " + at, mix(sf, mu, 0.7), False))
+        if "space" in row:
+            segs.append(("  " + seat["space"], mix(sf, mu, 0.7), False))
+        pct = ctx.get((seat.get("server"), seat.get("pane")))
+        hot = P["blocked"] if (pct or 0) >= 80 else P["error"] if (pct or 0) >= 60 else mix(sf, mu, 0.75)
+        since = seat.get("since")
+        right = [((age(now - since) if since else seat.get("age", "")).rjust(4), mix(sf, mu, 0.75), False)]
+        if "ctx" in row and pct is not None:
+            right.insert(0, (("%d%%" % pct).rjust(4), hot, False))
+        line(segs, key, bar=here, right=right)
+        if sg == "needs" and seat.get("reason"):  # why it needs you, always
+            line([("   " + seat["reason"], mix(P["blocked"], tx, 0.3), False)], key, bar=here)
+        elif sec.get("second") == "ask" and ask:  # the ask is its own target: a click opens it
+            parts = textwrap.wrap(ask, max(1, W - 6)) or [ask]   # a sidebar 6 columns wide or less still draws
+            if len(parts) > 2:
+                parts = parts[:2]
+                parts[1] = parts[1][:max(0, W - 7)] + "…"
+            akey = ("ask", seat["ask"])
+            for part in parts:
+                line([("   " + part, mix(sf, mu, 1.0 if hover == akey else 0.9), False)], akey, bar=here)
+        elif sec.get("second") == "work" and (root or ask):
+            # The outcome it serves, how far that is and whose turn, then the step in
+            # hand: one row each, cut and never wrapped. With no root known (no
+            # atomnote, or an ask atom cannot place) the step stands alone.
+            akey = ("ask", seat["ask"])
+            lit = 1.0 if hover == akey else 0.9
+            if root:
+                line([("   " + root, mix(sf, tx, 0.72 if hover == akey else 0.62), False)], akey, bar=here)
+                if at:
+                    turn = [(" · " + whose, P["accent"] if whose == ui.get("you") else mix(sf, mu, 0.7), False)]
+                    line([("   " + at, mix(sf, mu, lit), False)] + (turn if whose else []), akey, bar=here)
+            if ask and (not root or seat.get("ask_root") != seat.get("ask")):
+                line([("   " + ("└ " if root else "") + ask, mix(sf, mu, 0.9 * lit), False)], akey, bar=here)
+        elif sec.get("second") == "doing" and sg == "working" and seat.get("reason"):
+            line([("   " + seat["reason"], mix(sf, mu, 0.9), False)], key, bar=here)
+        if sec.get("meter") == "ctx" and pct is not None:
+            n = max(1, W - 12)
+            full = min(n, max(1, round(n * pct / 100)))
+            line([("   " + "━" * full, hot if pct >= 60 else mix(sf, P["working"], 0.7), False),
+                  ("━" * (n - full), mix(sf, P["line"], 0.9), False)], key, bar=here,
+                 right=[(("%d%%" % pct).rjust(4), hot, False)])
+        if sec.get("roomy"):
+            gap()
+
+    census, find, has_census = None, False, False
+    gap()
+    for note in check(recipe):
+        line([(" " + note, P["error"], False)])
+    for sec in recipe.get("sections", []):
+        kind = sec.get("kind")
+        if kind == "realm":
+            others = [r for r in realms if r != shown]
+            away = sum(tally([s for sp in realms[r]["spaces"] for s in sp["seats"]])["needs"] for r in others)
+            right = [("%s%d elsewhere" % (G["needs"], away), P["blocked"], False)] if away else []
+            line([(" " + (shown or "no realm"), tx, True), (" ▾" if others else "", mu, False)],
+                 ("title",), right=right)
+            if ui.get("menu") or (hover and hover[0] in ("title", "realm")):
+                for r in others:
+                    count = tally([s for sp in realms[r]["spaces"] for s in sp["seats"]])
+                    quiet = not (count["needs"] or count["working"] or count["waiting"])
+                    line([("   " + r, mix(tx, mu, 0.7 if quiet else 0.2), False)], ("realm", r),
+                         right=chips(count), chip=True)
+        elif kind == "agents":
+            show = [s for s in seats if sec.get("idle", True) or stage(s) != "free"]
+            if not show:
+                continue
+            if sec.get("title"):
+                gap()
+                head(sec["title"], mix(sf, tx, 0.75))
+            group = sec.get("group", "stage")
+            if group == "space":
+                parts = [(sp["name"], [s for s in show if s["space"] == sp["name"]], None) for sp in cur["spaces"]]
+            elif group == "none":
+                parts = [("", show, None)]
+            else:
+                parts = [(STAGE_LABEL[sg], [s for s in show if stage(s) == sg],
+                          P["blocked"] if sg == "needs" else None) for sg in STAGES]
+            for label, rows, col in parts:
+                if not rows:
+                    continue
+                gap()
+                if label:
+                    head(label, col)
+                for seat in sorted(rows, key=lambda s: STAGES.index(stage(s))):
+                    agent(seat, sec)
+        elif kind == "spaces":
+            gap()
+            if sec.get("title"):
+                head(sec["title"], mix(sf, tx, 0.75))
+                gap()
+            tints = [P["working"], P["accent"], P["done"], P["blocked"], P["muted"]]
+            for sp in cur["spaces"]:
+                here = (sp["server"], sp["name"]) == tuple(focus[:2])
+                badge = mix(sf, tints[sum(map(ord, sp["name"])) % len(tints)], 0.5)
+                line([(" ", sf, False), (" %s " % sp["name"][:1].upper(), (236, 238, 242), True, badge),
+                      (" " + sp["name"], tx if sp["seats"] or here else mix(tx, mu, 0.5), False)],
+                     ("space", sp["server"], sp["name"]), bar=here, right=chips(tally(sp["seats"])), chip=True)
+        elif kind == "find":
+            find = True
+        elif kind == "census":
+            has_census = True
+        if kind == "census" and seats:
+            census = [(" %d agent%s" % (len(seats), "" if len(seats) == 1 else "s"),
+                       mix(sf, mu, 0.8), False)] + chips(tally(seats), 0.85)
+
+    # The foot holds its place at the bottom: a note, then the count.
+    body, body_hits = out, hits
+    out, hits = [], {}
+    if ui.get("note"):
+        line([(" " + ui["note"], mix(sf, P["accent"], 0.9), False)])
+    eggs = ui.get("eggs")
+    new, old = eggs if eggs else (0, 0)
+    egg = []
+    if new > 0:
+        egg = [(G["egg"] + " ", tx, False), (str(new), P["accent"], True)]
+    elif old > 0 or ui.get("eggs_failed"):
+        egg = [(G["egg"], mu, False)]
+    if ui.get("eggs_failed"):                     # a repo's eggs could not be read: not "none"
+        egg.append(("?", mu, False))
+    if census or (egg and has_census):
+        line(census or [], ("eggs",) if egg else None, right=egg)
+    elif egg:
+        line([], ("eggs",), right=egg)
+    if find:
+        line([])
+        line([(" ⌕ Find a project", mix(sf, mu, 0.9), False)], ("find",),
+             right=[(" / ", mix(sf, mu, 0.8), False)], chip=True)
+    line([])
+    foot, foot_hits = out, hits
+    blank = paint(" " * W, sf, sf)
+    body = body[:max(0, H - len(foot))]
+    lines = body + [blank] * (H - len(body) - len(foot)) + foot
+    hits = {y: k for y, k in body_hits.items() if y < len(body) and k is not None}
+    hits.update({H - len(foot) + y: k for y, k in foot_hits.items() if k is not None})
+    lines = lines[:H]
+
+    finder = ui.get("finder")
+    if finder is not None:                        # a box over the lower rows; the rows under it take no click
+        box, pw = mix(sf, tx, 0.09), W - 2
+        rows = finder.get("rows", [])[:max(1, H - 8)]
+        pick = max(0, min(finder.get("pick", 0), len(rows) - 1))
+        query = finder.get("query", "")[-(pw - 5):]
+
+        def wrap(mid):
+            return paint(" ", sf, sf) + mid + paint(" ", sf, sf)
+
+        over = [(wrap(paint("▄" * pw, box, sf)), None),
+                (wrap(paint(" ⌕ ", mu, box) + paint(query, tx, box, True) + paint("▏", P["accent"], box)
+                      + paint(" " * max(0, pw - 4 - len(query)), box, box)), None)]
+        for n, rec in enumerate(rows):
+            bg = mix(box, tx, 0.10) if n == pick else box
+            tag = (rec.get("store") or "")[:max(0, pw - 8)] + " "
+            name = rec.get("name", "")[:max(0, pw - 2 - len(tag))]
+            over.append((wrap(paint("  " + name.ljust(pw - 2 - len(tag)), tx if n == pick else mix(tx, mu, 0.4), bg)
+                              + paint(tag, mix(box, mu, 0.8), bg)), ("project", n)))
+        if not rows:
+            over.append((wrap(paint((finder.get("empty") or "  no project by that name").ljust(pw)[:pw], mu, box)), None))
+        over.append((wrap(paint("  Enter or click: open   Esc".ljust(pw)[:pw], mix(box, mu, 0.6), box)), None))
+        over.append((wrap(paint("▀" * pw, box, sf)), None))
+        y0 = max(0, H - len(foot) - len(over))
+        for n, (row, key) in enumerate(over):
+            if y0 + n < H:
+                lines[y0 + n] = row
+                hits.pop(y0 + n, None)
+                if key:
+                    hits[y0 + n] = key
+    return lines, hits
+
+
+# ---- live: the feed, the mouse, the frame's own client ----------------------
+ROOT = os.environ.get("SESSIONVIEW_ROOT") or os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+MOUSE = re.compile(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])")
+TOKEN = re.compile(r"\x1b\[[0-9;]*[A-Za-z~]|\x1bO[A-Za-z]|[\s\S]")
+PARTIAL = re.compile(r"\x1b\[(<[\d;]*)?$")         # a mouse report's start, at the end of a read
+POLL = 1.5                                        # seconds between looks for a client the feed does not hold
+
+
+def tmux_argv(server, *args):
+    """tmux on SERVER: the feed names a server outside the user's tmux folder by its path."""
+    return ["tmux", "-S" if server.startswith("/") else "-L", server, *args]
+
+
+def jump_argv(here, tty_, server, session, pane="", tmux_bin="tmux"):
+    """The tmux commands, in order, that show SESSION on SERVER (its PANE in front, when
+    given) in the client on TTY_, which is on server HERE now. Every client act names
+    TTY_: the feed holds a control client on each realm server, and an untargeted
+    switch or detach may act on that one. No tty, or a client found on no server: []."""
+    if not tty_ or not here:
+        return []
+    cmds = []
+    if pane:                                      # select before the move: the attach shows it
+        cmds += [tmux_argv(server, "select-window", "-t", pane), tmux_argv(server, "select-pane", "-t", pane)]
+    if here == server:
+        cmds.append(tmux_argv(server, "switch-client", "-c", tty_, "-t", "=" + session))
+    else:                                         # tmux cannot switch servers: the client is replaced
+        cmds.append(tmux_argv(here, "detach-client", "-t", tty_, "-E", attach_cmd(server, session, tmux_bin)))
+    return cmds
+
+
+PAGE_SIZE = ("70%", "80%")                        # an ask's page box: wide enough to read, the frame still seen
+
+
+def popup_argv(server, client, words, env=None):
+    """The tmux command that opens the command WORDS in a popup over all of CLIENT's
+    terminal on SERVER, with no border; ENV (and the ASK server and client) go in by -e."""
+    argv = tmux_argv(server, "display-popup", "-c", client, "-EE", "-B", "-w", "100%", "-h", "100%")
+    env = dict(env or {}, SESSIONVIEW_ASK_SERVER=server, SESSIONVIEW_ASK_CLIENT=client)
+    for name, value in sorted(env.items()):
+        argv += ["-e", "%s=%s" % (name, value)]
+    return argv + [shlex.join(words)]
+
+
+def page_argv(server, client, ask, look=None, env=None):
+    """The tmux command that opens ASK's page (bin/sessionview-ask) in a popup over all
+    of CLIENT's terminal on SERVER, with no border: tmux gives a popup no click outside
+    it, so the page draws the screen behind as its backdrop and its own box of PAGE_SIZE,
+    and a click on the backdrop closes it. The popup's shell is the server's, so ENV
+    carries what the page needs of this process (where atom is, the settings, the
+    Python), and SESSIONVIEW_ASK_SERVER and SESSIONVIEW_ASK_CLIENT name the screen."""
+    return popup_argv(server, client, [os.path.join(ROOT, "bin", "sessionview-ask"), ask], env)
+
+
+def attach_cmd(server, session, tmux_bin="tmux"):
+    """The shell line a terminal runs to become a client of SESSION on SERVER."""
+    return ("exec " + shlex.quote(tmux_bin) + " " + ("-S" if server.startswith("/") else "-L") + " "
+            + shlex.quote(server) + " attach -t =" + shlex.quote(session))
+
+
+def look_argv(server, session, conf):
+    """Give SESSION the frame's look (tmux/frame.conf: the tab bar on top). The file says
+    plain `tmux`; a shell function points each line at SERVER. Every line is a set."""
+    return ["sh", "-c", 'S="$1"; H="$3"; L="$4"; tmux() { command tmux "$H" "$L" "$@"; }; . "$2"',
+            "sh", session, conf, "-S" if server.startswith("/") else "-L", server]
+
+
+def where_argv(server):
+    return tmux_argv(server, "list-clients", "-F", "#{client_tty}\t#{session_name}\t#{pane_id}")
+
+
+def where(tty_, servers, run):
+    """(server, session, pane) of the client on TTY_, looked for on each of SERVERS; three
+    empty strings when it is on none. run(argv) returns a command's stdout."""
+    for server in servers if tty_ else ():
+        for row in run(where_argv(server)).splitlines():
+            parts = row.split("\t")
+            if len(parts) == 3 and parts[0] == tty_:
+                return (server, parts[1], parts[2])
+    return ("", "", "")
+
+
+def place(snap, tty_):
+    """(server, session, pane) of the client on TTY_ as the feed's `clients` holds it, or
+    None: no pin, a feed without the key, or a client on a server the feed does not read."""
+    for c in snap.get("clients") or () if tty_ else ():
+        if c.get("tty") == tty_:
+            return (c.get("server") or "", c.get("session") or "", c.get("pane") or "")
+    return None
+
+
+def catalog(run):
+    """Every store's projects, for the finder: [{store, name, server, path}]. The stores are
+    `tm store list`'s and a store's projects `tm project list --store PATH`'s, as the
+    classic sidebar asks; [] without tm."""
+    def rows(argv):
+        try:
+            data = json.loads(run(argv) or "[]")
+        except ValueError:
+            return []
+        return [r for r in data if isinstance(r, dict)] if isinstance(data, list) else []
+
+    out = []
+    for rec in rows(["tm", "store", "list", "-f", "json"]):
+        path = rec.get("path") or ""
+        if not path:
+            continue
+        store = rec.get("store") or rec.get("name") or ""
+        for proj in rows(["tm", "project", "list", "-f", "json", "--store", os.path.realpath(path)]):
+            if proj.get("name"):
+                out.append({"store": store, "name": proj["name"], "server": rec.get("socket") or "default",
+                            "path": os.path.realpath(path)})
+    return out
+
+
+def matches(projects, query, servers=(), limit=10):
+    """The finder's rows for QUERY, best first: the names that hold it, the earlier in the
+    name the better; only when none does, the names that hold its letters in order. A
+    project on one of SERVERS (the realm shown) comes before one elsewhere, and a shorter
+    name before a longer."""
+    q, whole, loose = query.lower(), [], []
+    for rec in projects:
+        name = rec["name"].lower()
+        at = name.find(q)
+        row = (max(at, 0), rec["server"] not in servers, len(name), name, rec["store"], rec)
+        if at >= 0:
+            whole.append(row)
+        else:
+            letters = iter(name)
+            if all(ch in letters for ch in q):
+                loose.append(row)
+    return [f[-1] for f in sorted(whole or loose, key=lambda f: f[:5])][:limit]
+
+
+def open_argv(rec):
+    """The command that makes (or keeps) a project's session on its store's server."""
+    return [os.path.join(ROOT, "bin", "sessionview-session"), rec["name"], "--socket", rec["server"],
+            "--store", rec["path"]]
+
+
+def sh(argv):
+    """A command's stdout; a missing binary or a failure is an empty answer."""
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def spawn(argv):
+    """Start a command and do not wait for it: a popup's tmux call returns when the popup
+    closes. False when it could not start."""
+    try:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return False
+    return True
+
+
+def call(argv, timeout=30):
+    """A command's exit code, given TIMEOUT seconds; -1 when it could not run or ran out."""
+    try:
+        return subprocess.run(argv, capture_output=True, timeout=timeout).returncode
+    except (OSError, subprocess.SubprocessError):
+        return -1
+
+
+class Reload(Exception):
+    """q: leave with exit 0, which the supervisor reads as start again."""
+
+
+class Quit(Exception):
+    """Q: leave with exit 3, which the supervisor reads as stop."""
+
+
+def settings(run=sh):
+    """The agents_* settings, from `sessionview config dump`; {} when it cannot be read."""
+    try:
+        data = json.loads(run([os.path.join(ROOT, "bin", "sessionview-config"), "dump"]) or "{}")
+    except ValueError:
+        return {}
+    return {k: v for k, v in data.items() if k.startswith("agents_")} if isinstance(data, dict) else {}
+
+
+class Bar:
+    def __init__(self, run=sh, feed=None, cfg=None, call=call, spawn=spawn, eggs_feed=None):
+        self.run, self.call, self.spawn = run, call, spawn
+        cfg = cfg or {}
+        views, looks = cfg.get("agents_views"), cfg.get("agents_looks")
+        self.views = views if isinstance(views, dict) and views else {"inbox": RECIPE}
+        self.looks = looks if isinstance(looks, dict) and looks else {"ink": {}}
+        self.view = cfg.get("agents_view") if cfg.get("agents_view") in self.views else next(iter(self.views))
+        self.look = cfg.get("agents_look") if cfg.get("agents_look") in self.looks else next(iter(self.looks))
+        self.dense, self.pills = bool(cfg.get("agents_dense")), bool(cfg.get("agents_pills"))
+        self.you = cfg.get("agents_you") if isinstance(cfg.get("agents_you"), str) else ""
+        self.corner = cfg.get("agents_corners") if cfg.get("agents_corners") in CORNERS else CORNERS[0]
+        self.feed_cmd = feed or [os.path.join(ROOT, "bin", "sessionview-panes"), "--follow", "--full"]
+        self.snap = {"realms": {}, "servers": [], "sessions": []}
+        self.focus = ("", "", "")
+        self.ui = {"realm": None, "last": None, "menu": False, "hover": None, "note": ""}
+        self.note_until = 0.0
+        self.hits = {}
+        self.looked = set()                       # (server, session) this frame has given its look
+        self.finder = None                        # the open finder: {"query": str, "pick": int}
+        self.writes = None                        # the settings still to write, in the order asked
+        self.projects, self.projects_at = None, 0.0   # the finder's list; None until first asked
+        self.held = ""                            # the start of a mouse report cut by the end of a read
+        roots, days = cfg.get("agents_eggs_roots"), cfg.get("agents_eggs_days")
+        self.eggs_roots = ([r for r in roots if isinstance(r, str) and r and not r.startswith("-")]
+                           if isinstance(roots, list) else [])    # "-x" would read as a flag of the feed's
+        self.eggs_failed = []                     # the repos the feed could not read
+        self.eggs_path = ""                       # this sidebar's own hand-over file, made at the first click
+        self.eggs_days = days if isinstance(days, (int, float)) and not isinstance(days, bool) and days >= 0 else 2
+        self.eggs = []
+        self.eggs_proc = None
+        self.eggs_cmd = eggs_feed
+        self.proc = None
+        self.wake_r, self.wake_w = os.pipe()
+        os.set_blocking(self.wake_w, False)
+
+    # -- what it knows -------------------------------------------------------
+    def tty(self):
+        """This frame's own client: the tty in the file $SESSIONVIEW_PIN names, else none."""
+        try:
+            with open(os.environ.get("SESSIONVIEW_PIN", ""), encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+
+    def poke(self):
+        try:
+            os.write(self.wake_w, b"x")
+        except OSError:                           # the pipe is full: a redraw is already due
+            pass
+
+    def follow(self):
+        """The feed: one whole snapshot a line, only when something changed."""
+        while True:
+            try:
+                self.proc = subprocess.Popen(self.feed_cmd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                             stderr=subprocess.DEVNULL, text=True)
+                for row in self.proc.stdout:
+                    try:
+                        self.heard(json.loads(row))
+                    except ValueError:
+                        continue
+                self.say("the feed stopped; starting it again", 5)
+            except OSError as e:
+                self.say("no feed: %s" % e, 5)
+            time.sleep(2)
+
+    def eggs_follow(self):
+        """The eggs feed: a line a change, {"eggs": [...]}. Not started when there is nothing to look in."""
+        cmd = self.eggs_cmd or ([os.path.join(ROOT, "bin", "sessionview-eggs"), "--follow", *self.eggs_roots]
+                                if self.eggs_roots else None)
+        if not cmd:
+            return
+        while True:
+            try:
+                self.eggs_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                                  stderr=subprocess.DEVNULL, text=True)
+                for row in self.eggs_proc.stdout:
+                    try:
+                        data = json.loads(row)
+                    except ValueError:
+                        continue
+                    if isinstance(data, dict) and isinstance(data.get("eggs"), list):
+                        self.eggs = data["eggs"]
+                        failed = data.get("failed")
+                        self.eggs_failed = [x for x in failed if isinstance(x, str)] if isinstance(failed, list) else []
+                        self.poke()
+            except OSError as e:
+                self.say("no eggs feed: %s" % e, 5)
+            time.sleep(5)
+
+    def heard(self, snap):
+        """A feed line: the snapshot, and with it where this frame's client is."""
+        self.snap = snap
+        now = place(snap, self.tty())
+        if now is not None:
+            self.at(now)
+        self.poke()
+
+    def at(self, now):
+        if now != self.focus:
+            if now[0] != self.focus[0]:           # the client changed server: its realm shows again
+                self.ui["realm"] = None
+            self.focus = now
+            self.poke()
+
+    def seek(self):
+        """Find this frame's client by asking tmux, only while the feed does not hold it: the
+        feed reads servers that carry a realm label, and a click can put the client on one
+        that carries none. Asks the server it was last on, then the default one."""
+        tty_ = self.tty()
+        if not tty_ or place(self.snap, tty_) is not None:
+            return False
+        self.at(where(tty_, list(dict.fromkeys(s for s in (self.focus[0], "default") if s)), self.run))
+        return True
+
+    def watch(self):
+        while True:
+            self.seek()
+            time.sleep(POLL)
+
+    def say(self, text, secs=4):
+        self.ui["note"], self.note_until = text, time.time() + secs
+        self.poke()
+
+    # -- what a click does ---------------------------------------------------
+    def goto(self, server, session, pane=""):
+        tty_, tmux_bin = self.tty(), shutil.which("tmux") or "tmux"
+        conf = os.path.join(ROOT, "tmux", "frame.conf")
+        if (server, session) not in self.looked and os.path.exists(conf):
+            self.looked.add((server, session))    # once a session: the look is a list of sets
+            self.run(look_argv(server, session, conf))
+        frame_ = os.environ.get("SESSIONVIEW_FRAME", "")
+        if ":" in frame_ and not self.pane_alive(frame_, tty_):
+            return self.reattach(frame_, server, session, pane, tmux_bin)
+        if not tty_:
+            return self.say("no pin: no terminal to move")
+        if not self.focus[0]:
+            return self.say("its terminal is on no server I see")
+        for argv in jump_argv(self.focus[0], tty_, server, session, pane, tmux_bin):
+            self.run(argv)
+        self.focus = (server, session, pane or self.focus[2])
+
+    def pane_alive(self, frame_, tty_):
+        fsock, fsess = frame_.split(":", 1)
+        return bool(tty_) and tty_ in self.run(
+            tmux_argv(fsock, "list-panes", "-t", "=" + fsess, "-F", "#{pane_tty}")).split()
+
+    def reattach(self, frame_, server, session, pane, tmux_bin):
+        """The frame's right pane died (its session ended): make it again as a client of
+        SESSION, and write its tty to $SESSIONVIEW_PIN so the next click moves it."""
+        fsock, fsess = frame_.split(":", 1)
+        side = self.run(tmux_argv(fsock, "show-options", "-v", "-t", fsess, "@sessionview_side_pane")).strip()
+        side = side or os.environ.get("TMUX_PANE", "")
+        if not side:
+            return self.say("no right pane, and mine is unknown")
+        width = shutil.get_terminal_size()[0]
+        if pane:
+            self.run(tmux_argv(server, "select-window", "-t", pane))
+            self.run(tmux_argv(server, "select-pane", "-t", pane))
+        new = self.run(tmux_argv(fsock, "split-window", "-h", "-P", "-F", "#{pane_id}", "-t", side,
+                                 "-e", "TMUX=", attach_cmd(server, session, tmux_bin))).strip()
+        if not new:
+            return self.say("could not open the right pane again")
+        self.run(tmux_argv(fsock, "set", "-t", fsess, "@sessionview_main_pane", new))
+        self.run(tmux_argv(fsock, "resize-pane", "-t", side, "-x", str(width)))
+        tty_ = self.run(tmux_argv(fsock, "display-message", "-p", "-t", new, "#{pane_tty}")).strip()
+        pin = os.environ.get("SESSIONVIEW_PIN", "")
+        if pin and tty_:
+            with open(os.open(pin, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+                f.write(tty_)
+        self.focus = (server, session, pane)
+
+    def click(self, key):
+        if self.finder is not None and (not key or key[0] != "project"):
+            self.finder = None                    # a click outside the finder closes it and does no more
+        elif not key:
+            self.ui["menu"] = False
+        elif key[0] == "title":
+            self.ui["menu"] = not self.ui["menu"]
+        elif key[0] == "realm":
+            self.ui["realm"], self.ui["menu"] = key[1], False
+        elif key[0] == "space":
+            self.goto(key[1], key[2])
+        elif key[0] == "agent":
+            self.goto(key[1], key[2], key[3] or "")
+        elif key[0] == "find":
+            self.find_open()
+        elif key[0] == "project":
+            self.finder["pick"] = key[1]
+            self.choose()
+        elif key[0] == "ask":
+            self.page(key[1])
+        elif key[0] == "eggs":
+            self.eggs_page()
+
+    def screen_of(self):
+        """(server, client) to show a page on: over the whole frame when this is one (its outer
+        terminal is the frame server's client), else the pinned terminal."""
+        frame_ = os.environ.get("SESSIONVIEW_FRAME", "")
+        if ":" in frame_:
+            server, fsess = frame_.split(":", 1)
+            client = self.run(tmux_argv(server, "list-clients", "-t", "=" + fsess, "-F", "#{client_name}")).strip()
+            client = client.split("\n")[0]
+        else:
+            server, client = self.focus[0], self.tty()
+        return server, client
+
+    def page(self, ask):
+        """Open ASK's page in a popup over the screen."""
+        server, client = self.screen_of()
+        if not (server and client):
+            return self.say("no terminal to show the ask on")
+        env = {k: v for k, v in os.environ.items() if k == "PATH" or k.startswith("SESSIONVIEW_")}
+        if not self.spawn(page_argv(server, client, ask, self.looks.get(self.look), env)):
+            self.say("no tmux to show the ask with")
+
+    def eggs_page(self):
+        """Write what the sidebar knows of the eggs, and open the eggs page on it."""
+        server, client = self.screen_of()
+        if not (server and client):
+            return self.say("no terminal to show the eggs on")
+        try:                                      # one file a sidebar, 0600, written over at each click
+            fd = -1
+            if self.eggs_path:                    # never made here, never through a link: a temp cleaner
+                try:                              # may have taken it, and the name is then anyone's
+                    fd = os.open(self.eggs_path, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
+                except OSError:
+                    fd = -1
+            if fd < 0:
+                fd, self.eggs_path = tempfile.mkstemp(prefix="sessionview-eggs-", suffix=".json")
+            with open(fd, "w", encoding="utf-8") as f:
+                json.dump({"eggs": self.eggs, "days": self.eggs_days, "failed": self.eggs_failed}, f)
+        except OSError as e:
+            return self.say("cannot write the eggs: %s" % e)
+        path = self.eggs_path
+        env = {k: v for k, v in os.environ.items() if k == "PATH" or k.startswith("SESSIONVIEW_")}
+        words = [os.path.join(ROOT, "bin", "sessionview-eggs"), "--from", path]
+        if not self.spawn(popup_argv(server, client, words, env)):
+            self.say("no tmux to show the eggs with")
+
+    # -- the finder ----------------------------------------------------------
+    def find_open(self):
+        self.finder = {"query": "", "pick": 0}
+        if self.projects is None or time.time() - self.projects_at > 60:
+            threading.Thread(target=self.find_load, daemon=True).start()
+
+    def find_load(self):
+        self.projects, self.projects_at = catalog(self.run), time.time()
+        self.poke()
+
+    def find_rows(self):
+        realm = realms_of(self.snap).get(self.ui["last"] or "", {})
+        return matches(self.projects or [], self.finder["query"], realm.get("servers", ()))
+
+    def choose(self):
+        """Open the picked project: go to its session, made first when it has none."""
+        rows, pick = self.find_rows(), self.finder["pick"]
+        self.finder = None
+        if not 0 <= pick < len(rows):
+            return
+        rec = rows[pick]
+        live = {(x.get("server"), x.get("name")) for x in self.snap.get("sessions", [])}
+        if (rec["server"], rec["name"]) in live:
+            return self.goto(rec["server"], rec["name"])
+        self.say("opening %s..." % rec["name"], 30)
+
+        def work():                               # its own 30 s: a cold store builds windows slowly, and
+            made = self.call(open_argv(rec), 30)  # a run cut short leaves a half-built session behind
+            names = self.run(tmux_argv(rec["server"], "list-sessions", "-F", "#{session_name}")).split("\n")
+            if made == 0 and rec["name"] in names:
+                self.goto(rec["server"], rec["name"])
+                self.say("opened %s" % rec["name"], 2)
+            else:
+                self.say("could not open %s" % rec["name"], 6)
+        threading.Thread(target=work, daemon=True).start()
+
+    def find_key(self, tok):
+        f = self.finder
+        if tok in ("\r", "\n"):
+            self.choose()
+        elif tok == "\x1b":
+            self.finder = None
+        elif tok == "\x1b[A":
+            f["pick"] = max(0, f["pick"] - 1)
+        elif tok == "\x1b[B":
+            f["pick"] = min(max(0, len(self.find_rows()) - 1), f["pick"] + 1)
+        elif tok in ("\x7f", "\x08"):
+            f["query"], f["pick"] = f["query"][:-1], 0
+        elif len(tok) == 1 and tok.isprintable():
+            f["query"], f["pick"] = f["query"] + tok, 0
+
+    def take(self, data):
+        """Keys and mouse reports, as the terminal sent them. A report cut by the end of a
+        read waits for its other half, so its click is not lost."""
+        data, self.held = self.held + data, ""
+        cut = PARTIAL.search(data)
+        if cut:
+            data, self.held = data[:cut.start()], cut.group(0)
+        last = 0
+        for m in MOUSE.finditer(data):
+            self.keys(data[last:m.start()])
+            last = m.end()
+            b, y, press = int(m.group(1)), int(m.group(3)), m.group(4) == "M"
+            key = self.hits.get(y - 1)
+            if b & 32:                            # the pointer moved
+                self.ui["hover"] = key
+            elif press and b & 67 == 0:           # the left button, and no wheel
+                self.click(key)
+        self.keys(data[last:])
+
+    def keep(self, key, value):
+        """Say what changed, and write it to the user's own settings, off the draw loop."""
+        self.say("%s: %s" % (key.removeprefix("agents_"), value), 2)
+        argv = [os.path.join(ROOT, "bin", "sessionview-config"), "set", key,
+                str(value).lower() if isinstance(value, bool) else value]
+
+        if self.writes is None:                   # one writer, in the order asked: `config set` reads,
+            self.writes = queue.Queue()           # changes a key and replaces the file with no lock, so
+            threading.Thread(target=self.write, daemon=True).start()   # two at once lose one or swap
+        self.writes.put(argv)
+
+    def write(self):
+        while True:
+            self.run(self.writes.get())
+
+    def keys(self, text):
+        for ch in TOKEN.findall(text):            # a key, or one whole escape sequence
+            if self.finder is not None:
+                self.find_key(ch)
+                continue
+            if ch == "/":
+                self.find_open()
+                continue
+            if ch == "q":
+                raise Reload
+            if ch == "Q":
+                raise Quit
+            if ch == "\x1b":
+                self.ui["menu"] = False
+            elif ch == "v":                       # the next view
+                names = list(self.views)
+                self.view = names[(names.index(self.view) + 1) % len(names)]
+                self.keep("agents_view", self.view)
+            elif ch.isdigit() and 0 < int(ch) <= len(self.looks):
+                self.look = list(self.looks)[int(ch) - 1]
+                self.keep("agents_look", self.look)
+            elif ch == "d":
+                self.dense = not self.dense
+                self.keep("agents_dense", self.dense)
+            elif ch == "c":
+                self.corner = CORNERS[(CORNERS.index(self.corner) + 1) % len(CORNERS)]
+                self.keep("agents_corners", self.corner)
+            elif ch == "r":
+                self.pills = not self.pills
+                self.keep("agents_pills", self.pills)
+
+    # -- the screen ----------------------------------------------------------
+    def draw(self, size):
+        now = time.time()
+        if self.ui["note"] and now > self.note_until:
+            self.ui["note"] = ""
+        seats = [s for ps in self.snap.get("realms", {}).values() for p in ps for s in p.get("seats", [])]
+        finder = None
+        if self.finder is not None:
+            finder = dict(self.finder, rows=self.find_rows(),
+                          empty="  reading the projects..." if self.projects is None else "")
+        ui = dict(self.ui, finder=finder, you=self.you,
+                  titles={s["ask"]: s["ask_title"] for s in seats if s.get("ask") and s.get("ask_title")},
+                  ctx={(s.get("server"), s.get("pane")): s["ctx"] for s in seats if s.get("ctx") is not None})
+        if self.eggs or self.eggs_failed:
+            ui["eggs"] = egg_count(self.eggs, self.eggs_days, now)
+            ui["eggs_failed"] = len(self.eggs_failed)
+        look = dict(self.looks.get(self.look) or {}, dense=self.dense, corner=self.corner, pills=self.pills)
+        lines, self.hits = frame(self.snap, self.views.get(self.view), look, self.focus, size, now, ui)
+        self.ui["last"] = pick_realm(realms_of(self.snap), self.focus, self.ui["realm"], self.ui["last"])
+        return lines
+
+    def loop(self, out, fd):
+        for work in (self.follow, self.watch, self.eggs_follow):
+            threading.Thread(target=work, daemon=True).start()
+        shown = None
+        while True:                               # drawn on input, on a feed line, and once a second for ages
+            ready, _, _ = select.select([fd, self.wake_r], [], [], 1.0)
+            if self.wake_r in ready:
+                os.read(self.wake_r, 4096)
+            if fd in ready:
+                self.take(os.read(fd, 4096).decode("utf-8", "ignore"))
+            cols, rows = shutil.get_terminal_size()
+            lines = self.draw((cols, rows))
+            if lines != shown:
+                shown = lines
+                out.write("\x1b[?2026h\x1b[H" + "\r\n".join(lines) + "\x1b[0m\x1b[?2026l")
+                out.flush()
+
+
+def live():
+    """The sidebar. Exit 0 asks the supervisor to start it again, 3 to stop."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("sessionview-agents: the sidebar needs a terminal; --snapshot FILE draws one frame without",
+              file=sys.stderr)
+        return 2
+    os.environ.setdefault("SESSIONVIEW_ROOT", ROOT)           # tmux/frame.conf asks for it
+    fd, bar, rc = sys.stdin.fileno(), Bar(cfg=settings()), 3
+    old = termios.tcgetattr(fd)
+    signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))      # as q: a clean reload
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(3))
+    signal.signal(signal.SIGWINCH, lambda *_: bar.poke())
+    tty.setcbreak(fd)
+    sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[2J")
+    try:
+        bar.loop(sys.stdout, fd)
+    except Reload:
+        rc = 0
+    except (Quit, KeyboardInterrupt):
+        rc = 3
+    finally:
+        if bar.proc:
+            bar.proc.terminate()
+        if bar.eggs_proc:
+            bar.eggs_proc.terminate()
+        if bar.eggs_path:                         # the hand-over file goes with its sidebar
+            try:
+                os.unlink(bar.eggs_path)
+            except OSError:
+                pass
+        sys.stdout.write("\x1b[?1003l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    return rc
+
+
+def main(argv):
+    snap, cols, rows, bare = None, 38, 40, False
+    it = iter(argv)
+    for a in it:
+        if a == "--snapshot":
+            snap = next(it)
+        elif a == "--cols":
+            cols = int(next(it))
+        elif a == "--rows":
+            rows = int(next(it))
+        elif a == "--plain":
+            bare = True
+    if snap is None:
+        return live()
+    try:
+        with open(snap, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        print("sessionview-agents: cannot read %s: %s" % (snap, e), file=sys.stderr)
+        return 1
+    lines, _ = frame(data, size=(cols, rows), now=time.time())
+    for row in lines:
+        print(plain(row).rstrip() if bare else row + "\x1b[0m")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

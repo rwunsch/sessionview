@@ -13,6 +13,30 @@ release moves them in here, under the new version.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
+### Added
+
+- A sidebar that shows agents by what they need from you:
+  `sessionview config set sidebar agents`, then press `q`. The old one stays the
+  default.
+- Find a project by typing part of its name: press `/` in the new sidebar.
+- Change how it looks: `v` for the view, `1` to `9` for the colours.
+- Every agent's state as JSON, for your own tools: `sessionview panes`.
+
+### Changed
+
+- The git tab's console grows and shrinks to fit each command (bash 4.4 or
+  newer).
+- The console keeps the height you drag it to. Set your own with
+  `console_height`.
+- Without `git egg` installed, projects no longer show a `?`.
+
+### Fixed
+
+- A click on some remote agents was refused.
+- `sessionview` installed from a checkout did not start.
+
 ## [0.4.0] - 2026-11-15
 
 ### Added
@@ -190,7 +214,7 @@ release moves them in here, under the new version.
   context % stays lined up on the right. The new field is `{idle_m}`, and
   the default `agent_format` now carries it. A settings file made by an
   earlier version keeps its own `agent_format`: to see the time, put
-  `{idle_m} ` before `{ctx}` in it, or run
+  `{idle_m}` and a space before `{ctx}` in it, or run
   `sessionview-config unset agent_format` to take the new default.
 - The sessionview skill points to the sessionkit skill's card on several
   agents in one seat or on one call, in one line after its opening

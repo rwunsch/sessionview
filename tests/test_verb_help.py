@@ -397,6 +397,10 @@ class RoutedVerbsNeedNoInheritedEnv(unittest.TestCase):
             "session": (["demo", "--print"], 0, None),
             "install": (["--check"], None, "requirements:"),
             "show": (["--current"], 3, "no sessionview frame"),
+            "console": (["rehook", "--dry-run", "--socket", "sv-test-nosuch"], 0, "no tmux server"),
+            "panes": (["--once", "-L", "sv-test-nosuch"], 0, "{}\n"),
+            "agents": (["--snapshot", "nosuch.json"], 1, None),
+            "ask": (["<nobody@nowhere>", "--plain"], 1, None),
         }
         self.assertEqual(sorted(cases), sorted(v for v in routed_verbs() if v != "sidebar"))
         for verb, (args, want_rc, want_out) in cases.items():
@@ -471,6 +475,7 @@ class RealUsageStillWorks(unittest.TestCase):
         self.assertNotIn("unknown argument", err)
         self.assertTrue(any("sessionview-config get autostart_agent" in c for c in calls), calls)
 
+    @support.needs_host
     def test_newtab_takes_a_name_that_starts_with_a_dash_after_double_dash(self):
         support.require_tmux()
         with support.private_tmux("newtab-dash") as pt, tempfile.TemporaryDirectory() as d:

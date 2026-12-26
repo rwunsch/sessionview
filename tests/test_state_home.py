@@ -400,6 +400,7 @@ class Fallback(Home):
         write(os.path.join(self.n, "picker-order"), "recent")
         self.assertEqual(self.python()["order"], "recent")
 
+    @support.needs_host
     def test_the_session_verb_appends_to_the_new_dir_only(self):
         support.require_tmux()
         self.seed_old()
@@ -444,6 +445,7 @@ class HoldsOld(Home):
     running, or new code that inherited it) and one at the new dir see the
     same files."""
 
+    @support.needs_host
     def test_a_recent_recorded_at_the_old_dir_is_listed_at_the_new(self):
         support.require_tmux()
         self.seed_old()
@@ -498,6 +500,7 @@ class PrivateModes(Home):
         r = support.run("sessionview-messages", "demo", "--print", env=self.env(**extra))
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    @support.needs_host
     def test_a_fresh_home_every_writer_makes_0600_files_in_0700_dirs(self):
         support.require_tmux()
         self.stub_mail_tools()
@@ -566,6 +569,7 @@ class PrivateModes(Home):
         self.assertEqual(self.python("flip")["umask"], 0o022)
 
 
+@support.needs_host
 class FramePin(HijackCase):
     """The frame's own pin, written by its shell once it has the terminal,
     is 0600, from a frame started at umask 022."""
@@ -638,6 +642,7 @@ class WritersWriteInPlace(Home):
         self.assertEqual(sorted(self.TESTS.values()),
                          sorted(n for n in dir(self) if n.startswith("test_writes_")))
 
+    @support.needs_host
     def test_writes_recent(self):
         support.require_tmux()
         self.at_both("recent.tsv", "1000\talpha\n",

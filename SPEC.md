@@ -23,7 +23,10 @@ and its plugin contract are borrowed from herdr, a different tool.
 - **The sessionview window** — `sessionview [SESSION]` in any terminal:
   a private outer tmux (the "frame", one session per terminal) holds two
   panes. Left = the sidebar under a supervisor (`q` reloads, `Q` quits,
-  a crash holds the error on screen and waits, SIGHUP = clean reload);
+  a crash holds the error on screen and waits, SIGHUP = clean reload).
+  The supervisor reads the `sidebar` setting each time round: `classic`
+  (the default, and any other value) runs `tmux-sidebar`, the view in
+  section 2; `agents` runs `sessionview agents`, section 2's last part;
   right = a tmux client attached to SESSION on its own
   server (`--sock`). The seam between them is a faint line; dragging it
   sets the sidebar's width, which is kept (`width`, and `fit` back to
@@ -84,8 +87,18 @@ defaults, not fixed. Rules:
   a real ref, else `master` if it exists, else `main`, else `master`.
   Cached 10 min per repo.
 - **The ready badge** (`{ready}` in `project_format`): the number of
-  ready tags waiting on the project's repo, then `ready_glyph` (an egg by
-  default). A click on it opens the project's `ready_window` tab (default
+  open eggs on the project's repo, one per branch, as `git egg tags
+  --local --open` lists them (the sidebar never names a tag prefix), then
+  `ready_glyph` (an egg by default); `?` when it cannot tell (no
+  default branch to measure against, or a `git egg` that fails). A git
+  with no `git egg` at all shows no badge, as when nothing is ready:
+  missing is told by git's own command list (`git --list-cmds`), so an
+  egg git finds as a builtin, in its exec-path, on PATH or as an alias
+  counts as installed. The count
+  runs off the render loop and appears a refresh later. Every 30 s it is
+  re-checked, not re-run: `git egg` runs again only when a tag or the
+  commit it measures against has moved (a `?`, and a missing `git egg`,
+  are always re-run). A click on it opens the project's `ready_window` tab (default
   `git`, lazygit). The project's repo is the one `sessionview-session
   --print` names on the viewed server and store, remembered per store: a
   store switch never counts another store's same-named repo.
@@ -115,11 +128,21 @@ defaults, not fixed. Rules:
   `status` with `shell` read as idle. Claude Code writes `shell` for a
   seat at its prompt whenever a background shell lives, so most idle
   seats say `shell`. A word with no glyph draws `?` and sorts last.
-- **Sort** (`sort`, default rank then idle time): blocked and waiting <
-  busy < idle.
+  The **hand**, the `hand` key of each `session list --json` row (`up`,
+  `finished`, `settled`, `parked` or null), replaces `idle` only: a seat
+  whose word would be idle takes the hand's word, and any other value
+  (null, missing, anything else) leaves it idle. A prompt (blocked,
+  waiting) and busy win over any hand. Glyphs: `▲` peach up, `✓` teal
+  finished, `◆` blue settled, `◇` peach parked. Up sorts with blocked and
+  waiting, parked with idle, finished and settled after idle. `hide: idle`
+  also hides finished, settled and parked, never up.
+- **Sort** (`sort`, default rank then idle time): blocked, waiting and
+  up < busy < idle and parked < finished and settled.
 - **Idle minutes** (`{idle_m}`, left of the context): only an idle seat
   shows a time, its whole minutes (`52m`). Idle is the seat's word
-  `idle` (above). `idle_s`
+  `idle`, `up`, `parked`, `finished` or `settled` (above); the
+  orange and red apply to idle, up and parked, while finished and settled
+  stay dim at any age. `idle_s`
   is the time in the current state, so a seat busy for an hour shows
   nothing.
   Dim grey; orange and bold from `agent_idle_orange` (45); red and bold
@@ -145,6 +168,60 @@ defaults, not fixed. Rules:
   so a drag made before the sidebar's first redraw is a drag too.
 - esc backs out of any view.
 
+**The agents sidebar** (`sidebar: agents`, or `sessionview agents` in any
+pane) is a second view of the same machine, drawn from `sessionview panes
+--follow --full` alone: it asks tmux nothing to draw, and draws again
+only on a feed line, on input and once a second.
+
+```text
+ kin ▾                            <- the REALM shown; click for the others
+ Needs you                        <- agents by what they need, in this
+ ▲ amy                       2m      order: Needs you (blocked), Working,
+   Needs permission: Bash            Waiting (stopped, holds an ask), Free
+ Working                             (stopped, holds none)
+ ● bob                      now   <- name, time in this state
+   Port the sidebar               <- the ask it holds (its `ask_title`)
+ Spaces                           <- the realm's tmux sessions
+▎ M  main                   ●2    <- gold bar = where this frame is
+ 3 agents ▲1 ●2                   <- a count by state
+```
+
+- One realm at a time: the realm of the server this frame's client is on,
+  until a pick from the title's list holds another.
+- A click on an agent or a space moves THIS frame's client (the tty in
+  `$SESSIONVIEW_PIN`) and no other: `switch-client -c TTY` on one server,
+  `detach-client -t TTY -E` to replace it across two. With no pin a click
+  moves nothing and a note says so. A click on an ask goes to the agent
+  that holds it. A click on an agent also makes its window the current
+  one of its session, which every client on that session sees: tmux
+  keeps one current window a session. When the frame's right pane has died, a click makes it
+  again and pins it.
+- The finder (`/`, or a click on the foot's "Find a project") opens a
+  project by name. Its list is every store's projects: `tm store list`
+  for the stores and `tm project list --store PATH` for each, asked when
+  the finder first opens and again after 60 s. Typing narrows it (the names
+  that hold the text, and only when none does, those that hold its
+  letters in order; the shown realm's projects first), the arrows move, Enter or a click
+  picks, esc or a click outside closes. A project with a session is
+  shown at once; one with none is made first, by `sessionview-session
+  NAME --socket SOCK --store PATH`, as the classic picker makes it.
+  A server that carries no realm label is not in the feed, so a project
+  opened there shows on the right while the sidebar keeps the realm it
+  had.
+- WHAT is shown is a view, a list of sections in `agents_views`; HOW it
+  is drawn is the sidebar and a look in `agents_looks`. `v` steps the
+  view and `1`-`9` pick a look; `d` (dense rows), `c` (how this frame's
+  own row is marked) and `r` (counts in a rounded chip) change the
+  drawing. Each key writes its `agents_*` setting to the user's file, so
+  it holds over a reload.
+- Where this frame's client is comes from the feed's `clients`, pushed
+  when it moves. Only while the feed does not hold the client (it is on
+  a server with no realm label) does the sidebar ask tmux, `list-clients`
+  on the server it was last on and on the default one, each 1.5 s.
+- `q` reloads (exit 0), `Q` quits (exit 3), as the classic sidebar.
+- It has no menus, mail row, remote hosts or store picker; those are the
+  classic sidebar's.
+
 ## 3. Actions
 
 - Click a project → `switch-client -c <sessionview client> -t SESSION`,
@@ -154,16 +231,19 @@ defaults, not fixed. Rules:
 - Click a remote row → a local session named after the host, with one
   window per remote session running `ssh -t host tmux attach` (the
   seat's window and pane are selected first); raised if it already
-  exists. The tab's pane carries the pane option
+  exists. The attach names the tmux server the session lives on there
+  (`tmux -L SERVER`) when that is not the host's default one, and a tab
+  is found again by the server and session its own attach names. The
+  tab's pane carries the pane option
   `@sessionview_remote_host` = the host, so the agent pane menu knows
   the pane is an ssh attach and not the agent.
 - Click the store name → that store's own session and its store view
   (`store_windows` tabs). `⋯` (or `s`) → Switch store, a menu over the
   sidebar.
 - A click on a remote seat whose pane is in no session on its host (a
-  stale pane id, a pane on another tmux server there) is refused with a
-  note in the sidebar, as every refused action is; no tab opens and no
-  ssh runs.
+  stale pane id, a pane on a server the poll did not list) is refused
+  with a note in the sidebar, as every refused action is; no tab opens
+  and no ssh runs.
 - A remote tab whose session has ended is flagged on the next clean
   poll: renamed `NAME (ended)`, with the ended session in the window
   option `@sessionview_remote_ended`. Remote hosts run
@@ -240,6 +320,69 @@ defaults, not fixed. Rules:
   tablet) sees the same window change; only grouped sessions avoid it.
   No frame on screen (every frame detached) is "not ours" too: moving a
   client nobody sees changes no screen.
+- **sessionview panes** prints every agent pane's state as one JSON
+  line, from each tmux server that carries a realm label (`tmux set -s
+  @realm NAME`) and from no other: helper, probe and scratch servers
+  get no client. `-L SERVER`
+  names a server to read, labelled or not. The frame's own server is
+  left out unless `-L` names it: it loads the same tmux config, so it
+  can inherit a label. An unlabelled server is
+  asked again (one `show -s`) every 30 s, so a label set later is
+  heard. The line: `{REALM: [{name: PROJECT, asks, seats: [SEAT]}]}`,
+  a SEAT being `{name, state, age, since, focus, reason, host, parent,
+  pane, server, session, ask, kit, ctx}`. `ctx` is the seat's context
+  use in percent, from `session list` (null with no reading); `--follow`
+  asks again each 15 s and prints only when a value moved. A pane that
+  reports a state with no
+  session row (another user's seat, or one started by hand) is a seat
+  too, named by its window, with `kit: false`; `session list` is asked
+  again for it each 2 s for its first minute, then each 30 s. `state` is
+  the pane's OSC 7501 state (tmux 3.9's
+  `pane_program_state`, set by the program itself), else its
+  `@agent_state` (a 3.8 server), else `idle`; `reason` is
+  `pane_program_message`; `ask` is the pane's `@ask` and `ask_title` its
+  `@ask_title`, the claimed ask's title ("" when unset; stale until the
+  next claim); `ask_root` is the top ask that step serves (equal to
+  `ask` when the pane holds a top ask), `ask_root_title` its title,
+  `ask_stage` how far it is (claim, define, design, do, review, close;
+  closed for a root that is closed)
+  and `ask_stage_whose` whose turn: from one `atom asks --root` over
+  every ask the panes hold, asked again each 15 s and when a pane's ask
+  changes, each "" with no ask, with no atomnote, or when atom fails; `since` is when `state` last changed (first seen, for a
+  pane already in it). REALM is the server's `@realm` (`tmux set -s @realm NAME`), else its socket
+  name. Seats come from `session list --json`, joined on server and pane
+  (by pid ancestry when its pane is null); a pane with no seat is left
+  out, and `--flat` prints every pane instead. `--full` wraps the
+  snapshot as `{realms: SNAPSHOT, servers: [{name, label}], sessions:
+  [{server, name, realm, seats, panes}]}`: `label` is the server's raw
+  `@realm` ("" when unset), and every session shows, a seatless one
+  with `seats: 0`. It also carries `clients: [{tty, server, session,
+  pane}]`: real clients only (no control-mode one), `pane` the active
+  pane of the client's session's current window. `--follow` runs one
+  control-mode client per server, with one subscription whose format
+  loops `#{S:#{W:#{P:...}}}` (a `%*` subscription sees only the attached
+  session) and a second that pushes the clients, and prints the whole
+  snapshot again each time it changes, never on a clock tick and never
+  for `age` alone. It runs `session
+  list` again only when a pane comes, goes or starts another program, or
+  a pane with a state has no seat yet. The servers are the sockets in
+  the user's tmux directory and in the realm folder (`/Users/Shared/tmux`,
+  one socket a realm, owned by the realm's user; `SESSIONVIEW_REALM_DIR`
+  moves it), found by stat every 5 s, or those `-L` names and `-S`
+  paths. A server reached both ways (a symlink) counts once, by its
+  name; one outside the tmux directory is named by its path in
+  `server`, for `tmux -S`. A socket that refuses a connect (its server gone) is never
+  handed to tmux, which would start a server there; it is asked again by
+  a connect each rescan, with no fork. A client whose session closes is
+  attached again after 1 s,
+  then 2, 4 and on up to 60 s while it fails. Known effect: the control
+  client counts as an attached client of its session, and an untargeted
+  tmux command run from outside tmux may pick it, so a caller that moves
+  a client names it (`-c TTY`). Trust runs both ways: the feed attaches
+  a control-mode client to every realm server it reads, including one
+  another user owns that has granted `server-access -aw` to the reader;
+  that owner's `detach-client -E CMD` against it was probed and ran
+  nothing, though not exhaustively.
 - **Tab bar**: click selects; drag reorders (`MouseDrag1Status
   swap-window -d -t=`); `+` opens the new-tab picker; a dim `×` closes
   the tab. The `×` is on by default; `@sessionview_tab_close 0` turns
@@ -289,13 +432,19 @@ tab's `command`, `user_mail_command`, `agent_command`.
   pane on it, or null. Pane ids repeat across servers, so a local seat
   without `tmux_socket` is placed by its pid's ancestry on the viewed
   server; only a seat with no pid (or no `ps`) falls back to the pane id
-  it reports. A remote seat is placed by its pane id on its own host.
+  it reports. A remote seat is placed by its `tmux_socket` and its pane
+  id on its own host; one that names no server (no `tmux_socket`, or
+  one that is not a string) is read on that host's default server.
 - **`session start --list-agents`** — the agents the picker offers.
   Starting one runs `agent_command` (default `session start
   --tmux-target {project} --no-switch {agent}`).
 - **Remotes** — for each host in `remotes`, one ssh call per
   `remote_refresh` (default 5 s): `session list --json` plus tmux
-  `list-panes` / `list-sessions`, with `BatchMode`; the sidebar keeps
+  `list-panes` / `list-sessions` of the host's default server and of
+  each server its seats name, with `BatchMode`. A server first named in
+  a poll is asked in a second call at once, and in the one call from
+  then on. A server name that is not plain (letters, digits, `.`, `_`,
+  `-`) is never sent, and its seats have no session. The sidebar keeps
   no control socket of its own. With `remote_connect = "ride"` (the
   default) it asks `ssh -O check HOST` and uses only a control master
   you already hold, otherwise it shows `not connected · ssh HOST`;
@@ -313,8 +462,12 @@ tab's `command`, `user_mail_command`, `agent_command`.
 - **`tm`** — `tm store list -f json`, `tm project list -f json --store
   S`, `tm store boot NAME` (to open a store whose server is down), `tm
   project get NAME` (the repo url); the taskmaster plugin adds `tm kick`.
-- **git** — `git -C REPO` `rev-parse`, `symbolic-ref`, `status` and
-  `for-each-ref` (the branch, the git status, the ready tags). Read only.
+- **git** — `git -C REPO` `rev-parse`, `symbolic-ref` and `status` (the
+  branch, the git status), and `git egg tags --local --open --json` (the
+  ready badge; when it fails, `git --list-cmds=builtins,main,others,alias`
+  tells a missing `git egg` from a failing one), re-run only when `show-ref --tags`, `config --get
+  init.defaultBranch` and `for-each-ref` on origin/HEAD and the default
+  heads say a tag or the measured commit moved. Read only.
 - **tmux** — the substrate: every view and jump is a tmux command.
 
 ## 5. Plugins — `plugins/NAME/plugin.toml` (from herdr's contract)
@@ -383,7 +536,9 @@ and so do two colours (`selected_fg`, `popup_bg`) and the idle
 thresholds (`agent_idle_orange`, `agent_idle_blink`, `agent_idle_red`,
 in minutes); the rest do not yet (the glyph palette is in the sidebar,
 the tab bar's in the tmux confs).
-`get KEY --where` names the file that decided.
+`get KEY --where` names the file that decided. `sidebar` (`classic` or
+`agents`) picks which sidebar the frame runs; the `agents_*` keys shape
+the agents one and the other row and layout keys the classic one.
 
 ## 7. Known limits
 
@@ -393,6 +548,9 @@ the tab bar's in the tmux confs).
   host: the tab knows the host and remote session, not which tmux
   server there holds the agent, so a kill from here could hit the
   wrong pane.
+- Two tmux servers on one remote host that each hold a session of the
+  same name show as two rows and two tabs of that name; nothing on the
+  row says which server.
 - A remote seat's voice and tm are read from local `ps` argv; over ssh
   they are unknown, so Speak is greyed. `session list --json` could
   carry them.

@@ -149,6 +149,7 @@ class RepoCacheStore(unittest.TestCase):
         return json.loads(r.stdout.strip().splitlines()[-1])
 
     def test_switch_serves_the_viewed_stores_repo(self):
+        support.require_git_egg()           # the badge count is git egg's
         out = self.scenario("switch")
         self.assertEqual(out["a"], self.clone_a)
         self.assertEqual(out["a_ready"], 1)

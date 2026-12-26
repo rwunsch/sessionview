@@ -192,6 +192,7 @@ class TrailingSlotRefuses(unittest.TestCase):
         ["sessionview-install", "--check", "--bogus"],
         ["sessionview-install", "--relink", "--bogus"],
         ["sessionview-from", "--bogus"],
+        ["sessionview-console", "rehook", "--bogus"],
         ["sessionview-config", "path", "--bogus"],
         ["sessionview-config", "get", "width", "--bogus"],
         ["tmux-sidebar", "--once", "--bogus"],
@@ -204,6 +205,12 @@ class TrailingSlotRefuses(unittest.TestCase):
         ["sessionview-newtab", "foo", "/tmp", "--bogus"],
         ["sessionview-show", "--current", "--bogus"],
         ["sessionview-show", "FILE", "--dry-run", "--bogus"],
+        ["sessionview-panes", "--once", "--bogus"],
+        ["sessionview-panes", "--follow", "-L", "x", "--bogus"],
+        ["sessionview-agents", "--snapshot", "x.json", "--bogus"],
+        ["sessionview-ask", "<a@b>", "--plain", "--bogus"],
+        ["sessionview-eggs", "--census", "--bogus"],
+        ["sessionview-eggs", "--from", "x.json", "--plain", "--bogus"],
     )
 
     def test_a_trailing_unknown_flag_refuses_in_every_tool(self):

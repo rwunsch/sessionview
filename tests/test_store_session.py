@@ -160,6 +160,7 @@ class Case3PrivateServer(StoreBase):
         self.assertIn("tm store boot", r.stderr)
         self.assertFalse(self.pt.alive(), "store mode started a down server")
 
+    @support.needs_host
     def test_b_after_boot_adds_the_oracle_tabs(self):
         for ident in ("fx-corp", "fx-legacy", "fx-named"):
             with self.subTest(store=ident):
@@ -178,6 +179,7 @@ class Case3PrivateServer(StoreBase):
                 self.assertEqual(self.tabs(ident), (boot_i, ORACLE[ident]), "not idempotent")
                 self.assertEqual(self.active(ident), "tasks", "a re-run without --fresh moved the window")
 
+    @support.needs_host
     def test_b_fresh_lands_on_tasks_after_boot(self):
         self.boot("fx-named")
         (boot_i, _, _), = self.pt.windows("fx-named")
@@ -188,6 +190,7 @@ class Case3PrivateServer(StoreBase):
         env = self.pt.tmux("show-environment", "-g", "TASKMASTER_STORE")
         self.assertEqual(env.stdout.strip(), "TASKMASTER_STORE=fx-named")
 
+    @support.needs_host
     def test_c_retrofit_only_adds(self):
         t = self.pt.tmux
         self.assertEqual(t("new-session", "-d", "-s", "store", "-n", "project").returncode, 0)
@@ -207,6 +210,7 @@ class Case3PrivateServer(StoreBase):
         self.assertEqual([n for _, n, _ in after].count("messages"), 1, "a second messages window")
         self.assertEqual(self.active("store"), "work")
 
+    @support.needs_host
     def test_d_never_creates_store(self):
         self.assertEqual(self.pt.tmux("new-session", "-d", "-s", "alpha").returncode, 0)
         r = self.store("store", "fx-legacy")
@@ -214,6 +218,7 @@ class Case3PrivateServer(StoreBase):
         self.assertIn("never creates a 'store' session", r.stderr)
         self.assertEqual(self.pt.sessions(), ["alpha"])
 
+    @support.needs_host
     def test_e_creates_the_identity_on_a_live_server(self):
         self.assertEqual(self.pt.tmux("new-session", "-d", "-s", "alpha").returncode, 0)
         alpha = self.pt.windows("alpha")
@@ -227,6 +232,7 @@ class Case3PrivateServer(StoreBase):
         self.assertFalse(os.path.exists(os.path.join(self.fx.state, "recent.tsv")),
                          "a store session joined the project recency")
 
+    @support.needs_host
     def test_e_bare_creates_slipbox_only(self):
         self.assertEqual(self.pt.tmux("new-session", "-d", "-s", "alpha").returncode, 0)
         r = self.store("fx-bare", "fx-bare")

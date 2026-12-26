@@ -63,6 +63,7 @@ class BoxTop(ViewBase):
                 self.assertLessEqual(t + n, h, f"off-pane: anchor {a}, {n} rows in {h}")
 
 
+@support.needs_host
 class AnchoredOverlay(ViewBase):
     """render_base + overlay on a private server: the box lands beside the
     row each menu was opened from, top, middle and bottom."""
@@ -201,6 +202,7 @@ class AnchoredOverlay(ViewBase):
         self.assertIn("Switch store", lines[first + 1])
 
 
+@support.needs_host
 class ClickInAPane(ViewBase):
     """The mouse loop end to end: the real sidebar in a pane on the private
     server, fed the SGR bytes of a right-click. The box is read back off the

@@ -81,6 +81,7 @@ def dead_links(tree):
             for n, t in links.unresolved(os.path.join(tree, rel))]
 
 
+@support.needs_host
 @unittest.skipUnless(shutil.which("uv"), UV_SKIP)
 class WheelLinks(unittest.TestCase):
     """Both builds, built once for the class."""

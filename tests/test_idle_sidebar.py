@@ -273,6 +273,7 @@ class Alignment(_Pure):
         self.assertTrue(row.endswith(" 34m   7% "), row)
 
 
+@support.needs_host
 class Render(unittest.TestCase):
     """`tmux-sidebar --once` at 34 columns on a private socket."""
 

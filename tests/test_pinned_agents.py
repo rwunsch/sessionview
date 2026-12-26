@@ -138,6 +138,7 @@ class PureSort(unittest.TestCase):
         self.assertEqual(out[-1], "kim")
 
 
+@support.needs_host
 class Render(unittest.TestCase):
     """`tmux-sidebar --once` on a private socket: the drawn agent rows."""
 

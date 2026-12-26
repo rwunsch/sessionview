@@ -1,0 +1,811 @@
+#!/bin/sh
+''':'
+# Started by sh: re-run this file with a Python 3.11 or newer. The rest of
+# the file is Python; to Python, these lines are one string. Stdlib only.
+# -h/--help and every argument are checked here, in sh, before any Python
+# runs: a bad argument is exit 2, the usage on stderr, nothing asked of tmux.
+usage() { cat <<'USAGE'
+sessionview-panes - every agent pane's state on each tmux server, as JSON.
+
+usage: sessionview panes [--once] [--flat | --full] [-L SERVER | -S PATH]...
+       sessionview panes --follow [--flat | --full] [-L SERVER | -S PATH]...
+
+  --once     print one snapshot and exit (the default)
+  --follow   one control-mode client per tmux server; print the whole
+             snapshot again each time it changes, and never on a clock tick
+  --flat     every pane, one record each, not grouped by seat
+  --full     the snapshot under "realms", with "servers" (each server
+             read and its @realm: "" only for one -L names that has
+             none), "sessions" (every session, with its count of
+             seats, so a seatless one shows) and "clients" (each real
+             tmux client's tty, server, session and pane)
+  -L SERVER  this tmux server only (again for more), labelled or not;
+             default: every server in this user's tmux directory, and in
+             the realm folder (/Users/Shared/tmux, or
+             $SESSIONVIEW_REALM_DIR), that carries a realm label (tmux
+             set -s @realm NAME). A server with none is left alone: one
+             `show -s` asks it again each 30 s, and no client attaches
+  -S PATH    the server at this socket path, as -L names one (again for
+             more); a server outside this user's tmux directory is named
+             by its path in "server", for `tmux -S`
+
+A snapshot is one line: {REALM: [{name: PROJECT, asks, seats: [SEAT]}]}.
+A SEAT is {name, state, age, since, focus, reason, host, parent, pane,
+server, session, ask, ask_title, ask_root, ask_root_title, ask_stage,
+ask_stage_whose, kit, ctx}. ctx is its context use in percent (null with
+no reading), from `session list`, asked again each 15 s. ask is the step:
+the ask the pane holds (@ask). ask and ask_title are "" for a pane with no
+row in `session list` on a server with no @realm label (a killed session
+leaves @ask behind); --follow waits 2 s for a new seat's row first. A pane
+on a realm server keeps them, as does every pane when `session list` fails
+or gives no row at all. ask_root is the top ask it serves (ask
+itself when the pane holds a top ask), ask_stage how far that one is
+(claim, define, design, do, review, close; closed when it is closed)
+and ask_stage_whose whose turn; all from one `atom asks --root`, asked again each 15 s and when a
+pane's ask changes, and "" with no ask or when atom cannot say. kit is false for a
+pane that reports a state with
+no session row (another user's seat, or one started by hand), named by its
+window. state is the pane's OSC 7501 state (tmux 3.9's
+pane_program_state), else its @agent_state, else idle. reason is
+pane_program_message; since is when state last changed, in epoch seconds.
+REALM is the server's @realm (tmux set -s @realm NAME), else the server's
+socket name. Seats come from `session list --json`, joined on server and
+pane; it runs again only when a pane comes, goes, or starts another
+program, or a pane with a state has no seat yet.
+USAGE
+}
+refuse() { echo "sessionview-panes: $1" >&2; usage >&2; exit 2; }
+mode=""; prev=""; shape=""
+for a in "$@"; do
+  if [ "$prev" = "-L" ]; then
+    case "$a" in ""|-*) refuse "-L needs a server name";; esac
+    prev=""; continue
+  fi
+  if [ "$prev" = "-S" ]; then
+    case "$a" in /*) ;; *) refuse "-S needs a socket's absolute path";; esac
+    prev=""; continue
+  fi
+  case "$a" in
+    -h|--help) usage; exit 0;;
+    --once|--follow)
+      [ -z "$mode" ] || [ "$mode" = "$a" ] || refuse "--once and --follow: one or the other"
+      mode="$a";;
+    --flat|--full)
+      [ -z "$shape" ] || [ "$shape" = "$a" ] || refuse "--flat and --full: one or the other"
+      shape="$a";;
+    -L) prev="-L";;
+    -S) prev="-S";;
+    *) refuse "unknown argument '$a'";;
+  esac
+done
+[ "$prev" = "-L" ] && refuse "-L needs a server name"
+[ "$prev" = "-S" ] && refuse "-S needs a socket's absolute path"
+[ -n "${SESSIONVIEW_PYTHON:-}" ] && exec "$SESSIONVIEW_PYTHON" "$0" "$@"
+for p in python3.14 python3.13 python3.12 python3.11 python3; do
+  command -v "$p" >/dev/null 2>&1 || continue
+  "$p" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null && exec "$p" "$0" "$@"
+done
+echo "sessionview-panes: needs Python 3.11 or newer and found none on PATH (macOS ships 3.9)." >&2
+exit 1
+':'''
+__doc__ = """sessionview-panes: every agent pane's state, pushed by tmux.
+
+How it listens (measured on tmux next-3.9): a control-mode client's
+`refresh-client -B NAME:%*:FORMAT` sees only the panes of the session it is
+attached to, and a pane id from another session never fires. A subscription
+with an empty target and a format that loops #{S:#{W:#{P:...}}} sees every
+pane on the server, new panes included, at most once a second. So: ONE
+control client per server, one subscription with the whole server's panes
+in each value, and a second with its clients and each session's active
+pane (`#{pane_id}` inside #{L:...} is the formatting client's own, not each
+client's). The sh above checked the arguments.
+"""
+import json, os, queue, signal, socket, stat, subprocess, sys, threading, time
+
+F, R = "\x1f", "\x1e"          # field and record separators: no pane value holds them
+FIELDS = ("pane", "session", "window", "window_name", "pid", "program",
+          "pstate", "message", "agent_state", "ask", "ask_title", "realm")
+FMT = F.join(("#{pane_id}", "#{session_name}", "#{window_index}", "#{window_name}",
+              "#{pane_pid}", "#{pane_program_name}", "#{pane_program_state}",
+              "#{pane_program_message}", "#{@agent_state}", "#{@ask}", "#{@ask_title}", "#{@realm}")) + R
+SUBNAME = "sessionview-panes"
+SUB = "#{S:#{W:#{P:" + FMT + "}}}"
+# The second subscription: every client, then G, then each session's active
+# pane (the active pane of its current window).
+G = "\x1d"
+CSUBNAME = "sessionview-clients"
+CFMT = "#{L:#{client_tty}" + F + "#{client_session}" + F + "#{client_control_mode}" + R + "}"
+AFMT = ("#{S:#{session_name}" + F + "#{W:#{?window_active,#{P:#{?pane_active,#{pane_id},}},}}"
+        + R + "}")
+CSUB = CFMT + G + AFMT
+RESCAN = float(os.environ.get("SESSIONVIEW_PANES_RESCAN", "5"))   # socket dir, by stat: no fork
+# Realm servers' sockets, one a realm, owned by the realm's user (mode 660,
+# `server-access -aw` granted to whoever reads it).
+REALM_DIR = os.environ.get("SESSIONVIEW_REALM_DIR", "/Users/Shared/tmux")
+# The frame's own tmux server (bin/sessionview-frame) is never watched. It
+# loads the same tmux config as the user's server, so a realm label set there
+# labels it too, and its client pane shows the state of the pane it is
+# attached to: it would read as a seat named by the frame's window.
+FRAME = os.environ.get("SESSIONVIEW_FRAME_SOCK") or "sessionview-frame"
+# A live server with no @realm is asked again this often (one `show -s`).
+UNLABELLED_RECHECK = float(os.environ.get("SESSIONVIEW_PANES_UNLABELLED_RECHECK", "30"))
+RETRY_MAX = 60.0
+JOIN_GAP = 2.0                 # at most one `session list` this often for a seat not found yet
+ROWLESS_YOUNG = 60.0           # a pane with no seat for less than this may still register
+ROWLESS_GAP = 30.0             # after that, `session list` is asked for it this often
+# Each seat's context use comes from `session list`: asked again this often.
+CTX_EVERY = float(os.environ.get("SESSIONVIEW_PANES_CTX_EVERY", "15"))
+# The ask root and its stage are atomnote's to say. One `atom asks --root`
+# over every ask a pane holds: on the ctx beat, since a stage moves when
+# OTHER seats act and pushes nothing, and at once when a pane's ask changes.
+WORK_EVERY = float(os.environ.get("SESSIONVIEW_PANES_WORK_EVERY", "15"))
+WORK_TIMEOUT = 10.0
+WORK_KEYS = ("ask_root", "ask_root_title", "ask_stage", "ask_stage_whose")
+ATOM = os.environ.get("SESSIONVIEW_ATOM", "atom")
+
+
+def parse(text):
+    """Pane records from a list-panes output or a subscription value: each
+    record ends in R, its fields split by F. A newline inside a value (a
+    message, an option) becomes a space. The first record of a pane id wins:
+    a window linked into two sessions is listed under both."""
+    out, seen = [], set()
+    for chunk in text.split(R):
+        chunk = chunk.lstrip("\n")
+        if not chunk:
+            continue
+        vals = chunk.split(F)
+        if len(vals) != len(FIELDS):
+            continue
+        rec = dict(zip(FIELDS, (v.replace("\n", " ") for v in vals)))
+        if not rec["pane"].startswith("%") or rec["pane"] in seen:
+            continue
+        seen.add(rec["pane"])
+        out.append(rec)
+    return out
+
+
+def records(text, count):
+    """The records of TEXT (each ends in R, its fields split by F) that have
+    COUNT fields."""
+    for chunk in text.split(R):
+        vals = chunk.lstrip("\n").split(F)
+        if len(vals) == count:
+            yield vals
+
+
+def client_rec(tty, server, session, pane):
+    return dict(tty=tty, server=server, session=session, pane=pane)
+
+
+def parse_clients(value, server):
+    """The real clients of a CSUB value, in tmux's order: the feed's own and
+    any other control-mode client left out, as is one with no tty."""
+    listed_part, _, active_part = value.partition(G)
+    active = dict(records(active_part, 2))
+    return [client_rec(tty, server, session, active.get(session, ""))
+            for tty, session, control in records(listed_part, 3) if tty and control != "1"]
+
+
+class Control:
+    """Whole subscription values out of control-mode lines. A value that
+    holds a newline arrives over two lines or more: one that does not end in
+    R yet takes the lines after it until one does."""
+    PREFIX = "%subscription-changed "
+    CAP = 1 << 20
+
+    def __init__(self, name=SUBNAME):
+        self.name, self.buf = name, None
+
+    def feed(self, line):
+        """One line, its newline gone. A whole value, else None."""
+        if self.buf is not None:
+            self.buf += "\n" + line
+            if self.buf.endswith(R):
+                value, self.buf = self.buf, None
+                return value
+            if len(self.buf) > self.CAP:
+                self.buf = None
+            return None
+        if not line.startswith(self.PREFIX):
+            return None
+        head, sep, value = line.partition(" : ")
+        words = head.split(" ")
+        if not sep or len(words) < 2 or words[1] != self.name:
+            return None
+        if value == "" or value.endswith(R):
+            return value
+        self.buf = value
+        return None
+
+
+def state_of(rec):
+    """pane_program_state (tmux 3.9, set by the program itself), else the
+    @agent_state a hook set (a 3.8 server), else idle."""
+    s = (rec.get("pstate") or rec.get("agent_state") or "").strip().lower()
+    return s or "idle"
+
+
+def age(secs):
+    secs = max(0, int(secs))
+    if secs < 60:
+        return "now"
+    if secs < 3600:
+        return "%dm" % (secs // 60)
+    if secs < 86400:
+        return "%dh" % (secs // 3600)
+    return "%dd" % (secs // 86400)
+
+
+class Since:
+    """When each pane's state last changed. A pane first seen is stamped
+    then: tmux keeps no time for an OSC 7501 state."""
+
+    def __init__(self):
+        self.seen = {}
+
+    def stamp(self, key, state, now):
+        old = self.seen.get(key)
+        if old is None or old[0] != state:
+            self.seen[key] = (state, now)
+            return now
+        return old[1]
+
+    def keep(self, live):
+        for k in [k for k in self.seen if k not in live]:
+            del self.seen[k]
+
+
+def tmux_dir():
+    return os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", "tmux-%d" % os.getuid())
+
+
+def addr(key):
+    """tmux's address for a server key: a socket name in this user's tmux
+    directory (-L), or a socket's absolute path (-S)."""
+    return ["-S", key] if key.startswith("/") else ["-L", key]
+
+
+def sock_path(key):
+    return key if key.startswith("/") else os.path.join(tmux_dir(), key)
+
+
+def listed(d, prefix=""):
+    try:
+        return [prefix + n for n in sorted(os.listdir(d))]
+    except OSError:
+        return []
+
+
+def sockets(only=()):
+    """{key: (device, inode)} of the servers to watch: the -L names and -S
+    paths in ONLY, else every socket in this user's tmux directory but the
+    frame's (FRAME), then
+    every one in the realm folder, by its path. A server reached both ways
+    (a symlink in the tmux directory) counts once, by its name. A stat
+    each, no tmux call."""
+    keys = list(only) or ([k for k in listed(tmux_dir()) if k != FRAME]
+                          + listed(REALM_DIR, os.path.join(REALM_DIR, "")))
+    out, seen = {}, set()
+    for k in keys:
+        try:
+            st = os.stat(sock_path(k))
+        except OSError:
+            continue
+        ino = (st.st_dev, st.st_ino)
+        if stat.S_ISSOCK(st.st_mode) and ino not in seen:
+            seen.add(ino)
+            out[k] = ino
+    return out
+
+
+def answers(name):
+    """Does a server listen on socket NAME? One AF_UNIX connect, no fork. A
+    dead socket file (its server gone) refuses, and a tmux client sent to it
+    STARTS A SERVER there (measured on next-3.9: `-C attach` on a dead
+    socket printed "no sessions" and left a new socket, a new inode), so a
+    socket that refuses is never handed to tmux."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(0.5)
+    try:
+        s.connect(sock_path(name))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def label(name):
+    """A live server's @realm label, "" when it has none or cannot say: one
+    `show -s`, asked only of a socket that answers (`answers`)."""
+    try:
+        r = subprocess.run(["tmux", "-N", *addr(name), "show", "-s", "-v", "@realm"],
+                           capture_output=True, text=True, timeout=5, errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def watched(name, only):
+    """Does the feed watch server NAME? Only a live one (`answers`), and by
+    default only one with a realm label: helper, probe and scratch servers
+    are left alone. A server named by -L is watched labelled or not."""
+    return answers(name) and (bool(only) or bool(label(name)))
+
+
+def list_panes(name):
+    """One server's panes by one list-panes (--once)."""
+    try:
+        r = subprocess.run(["tmux", "-N", *addr(name), "list-panes", "-a", "-F", FMT],
+                           capture_output=True, text=True, timeout=5, errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return parse(r.stdout) if r.returncode == 0 else None
+
+
+def list_clients(name):
+    """One server's real clients by one list-clients (--once), where
+    `#{pane_id}` is each client's own pane."""
+    fmt = F.join(("#{client_tty}", "#{client_session}", "#{client_control_mode}",
+                  "#{pane_id}")) + R
+    try:
+        r = subprocess.run(["tmux", "-N", *addr(name), "list-clients", "-F", fmt],
+                           capture_output=True, text=True, timeout=5, errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    return [client_rec(tty, name, session, pane)
+            for tty, session, control, pane in records(r.stdout, 4) if tty and control != "1"]
+
+
+def session_rows():
+    try:
+        r = subprocess.run(["session", "list", "--json", "--no-recap"],
+                           capture_output=True, text=True, timeout=15)
+        rows = json.loads(r.stdout or "[]") if r.returncode == 0 else []
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return []
+    return rows if isinstance(rows, list) else []
+
+
+def ppids():
+    out = {}
+    try:
+        r = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return out
+    for line in r.stdout.splitlines():
+        t = line.split()
+        if len(t) == 2:
+            out[t[0]] = t[1]
+    return out
+
+
+def join(panes, rows, parents=None):
+    """{(server, pane): seat row}. session list's tmux_socket and tmux_pane
+    first; a seat whose tmux_pane is null (a seat on a store's server) goes
+    to the pane whose shell is an ancestor of its pid. Remote seats (host
+    set) have no pane here."""
+    out, orphans = {}, []
+    for a in rows:
+        if not isinstance(a, dict) or a.get("host"):
+            continue
+        if a.get("tmux_pane"):
+            out[(a.get("tmux_socket") or "default", a["tmux_pane"])] = a
+        elif a.get("pid"):
+            orphans.append(a)
+    if orphans:
+        by_pid = {r["pid"]: (srv, r["pane"]) for srv, recs in panes.items() for r in recs}
+        parents = ppids() if parents is None else parents
+        for a in orphans:
+            p = str(a["pid"])
+            for _ in range(12):
+                if p in by_pid:
+                    out.setdefault(by_pid[p], a)
+                    break
+                p = parents.get(p, "")
+                if p in ("", "0", "1"):
+                    break
+    return out
+
+
+def listing(panes):
+    """(join of one `session list`, did it give any row). A list that failed
+    or is empty is no proof that a session died."""
+    rows = session_rows()
+    return join(panes, rows), bool(rows)
+
+
+def unlisted(panes, seats, listed):
+    """{(server, pane): record} of the panes `session list` shows to be gone:
+    no row in a list that answered (LISTED), on a server with no @realm
+    label. A realm server's seats are not in this user's list."""
+    if not listed:
+        return {}
+    return {(srv, r["pane"]): r for srv, recs in panes.items() for r in recs
+            if not r["realm"] and (srv, r["pane"]) not in seats}
+
+
+def bare(mid):
+    """A Message-ID without its angle brackets."""
+    return (mid or "").strip().strip("<>")
+
+
+def ask_ids(panes):
+    """The asks the panes hold, bare, each once, in order."""
+    return tuple(sorted({bare(r["ask"]) for recs in panes.values() for r in recs} - {""}))
+
+
+def work_rows(ids, run=subprocess.run):
+    """{ask id: its `atom asks --root` row} for IDS, from one atom process;
+    None when atom is missing, fails, is slow or says something unreadable,
+    so the caller keeps what it knew."""
+    if not ids:
+        return {}
+    cmd = [ATOM, "asks"] + [x for i in ids for x in ("--root", "<%s>" % i)] + ["-f", "json"]
+    try:
+        r = run(cmd, capture_output=True, text=True, timeout=WORK_TIMEOUT)
+        rows = json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if not isinstance(rows, list):
+        return None
+    return {bare(row["id"]): row for row in rows if isinstance(row, dict) and row.get("id")}
+
+
+def work_of(work, ask):
+    """A seat's ask root, its title, its stage and whose turn, for the ASK
+    its pane holds: "" each with no ask or no answer. A pane that holds the
+    root itself gets ask_root as it wrote ask, so the two compare equal."""
+    row = (work or {}).get(bare(ask)) or {}
+    root = bare(str(row.get("root") or ""))
+    return dict(ask_root=ask if root and root == bare(ask) else ("<%s>" % root if root else ""),
+                ask_root_title=str(row.get("root_title") or "") if root else "",
+                ask_stage=str(row.get("stage") or "") if root else "",
+                ask_stage_whose=str(row.get("whose") or "") if root else "")
+
+
+def lost(rowless_at, missed, joined):
+    """(gone, due): the panes whose ask is dropped, and when to join again to
+    decide the next one (None: nothing waits). A pane in MISSED (`unlisted`,
+    of the join made at JOINED) is not gone yet: ROWLESS_AT (updated here)
+    keeps the first join that missed it, and only a join JOIN_GAP later that
+    still misses it says so, so a new seat's ask does not flicker."""
+    gone, due = set(), None
+    for key, r in missed.items():
+        first = rowless_at.setdefault(key, joined)
+        if joined - first >= JOIN_GAP:
+            gone.add(key)
+        elif r["ask"] or r["ask_title"]:
+            due = min(first + JOIN_GAP, due or float("inf"))
+    for k in [k for k in rowless_at if k not in missed]:
+        del rowless_at[k]
+    return gone, due
+
+
+def snapshot(panes, seats, since, now, flat=False, work=None, gone=()):
+    """The feed. Grouped: {realm: [{name: project, asks, seats}]}: realm the
+    server's @realm, else its socket name (a realm is a tmux server);
+    project the seat's; only panes with a seat. Flat: every pane, one record
+    each. `age` is figured at `now`; sans_age() leaves it out. A pane in
+    GONE (`unlisted`) has no live session: its ask and ask_title come out empty."""
+    live, flat_out, realms = set(), [], {}
+    for srv in sorted(panes):
+        for r in panes[srv]:
+            key = (srv, r["pane"])
+            live.add(key)
+            st = state_of(r)
+            t = since.stamp(key, st, now)
+            a = seats.get(key)
+            if key in gone:
+                r = dict(r, ask="", ask_title="")
+            if flat:
+                flat_out.append(dict(server=srv, realm=r["realm"] or srv,
+                                     pane=r["pane"], session=r["session"],
+                                     window=r["window"], window_name=r["window_name"],
+                                     pid=r["pid"], program=r["program"], state=st,
+                                     reason=r["message"], ask=r["ask"], ask_title=r["ask_title"],
+                                     **work_of(work, r["ask"]), since=int(t),
+                                     age=age(now - t), seat=(a or {}).get("name") or ""))
+                continue
+            if a:
+                name, project, host = (a.get("name") or a.get("short") or r["pane"],
+                                       a.get("project") or "", a.get("host") or "")
+            elif reports(r):
+                # A pane that reports a state with no session row: a seat run
+                # by another user (its row is in that user's list) or started
+                # by hand. Named by its window; kit says it has no row.
+                name, project, host = r["window_name"] or r["pane"], "", ""
+            else:
+                continue
+            seat = dict(name=name, state=st, age=age(now - t), since=int(t), focus="",
+                        reason=r["message"], host=host, parent="", pane=r["pane"],
+                        server=srv, session=r["session"], ask=r["ask"], ask_title=r["ask_title"],
+                        **work_of(work, r["ask"]), kit=bool(a), ctx=ctx_of(a))
+            realms.setdefault(r["realm"] or srv, {}).setdefault(project, []).append(seat)
+    since.keep(live)
+    if flat:
+        return flat_out
+    return {realm: [dict(name=p, asks=0, seats=sorted(ss, key=lambda s: s["name"]))
+                    for p, ss in sorted(projs.items())]
+            for realm, projs in sorted(realms.items())}
+
+
+def full(panes, seats, grouped, ttys=None):
+    """--full: the grouped snapshot under "realms", with every live server
+    and its raw @realm label ("" when unset; its first pane's, since a
+    format cannot ask the server scope alone), every session with its count
+    of seats, so a session no seat sits in still shows, and every real
+    client (TTYS: server name to its clients)."""
+    servers, sessions = [], {}
+    for srv in sorted(panes):
+        recs = panes[srv]
+        servers.append(dict(name=srv, label=recs[0]["realm"] if recs else ""))
+        for r in recs:
+            k = (srv, r["session"])
+            row = sessions.setdefault(k, dict(server=srv, name=r["session"],
+                                              realm=r["realm"] or srv, seats=0, panes=0))
+            row["panes"] += 1
+            row["seats"] += (srv, r["pane"]) in seats
+    clients = sorted((c for cs in (ttys or {}).values() for c in cs),
+                     key=lambda c: (c["server"], c["tty"]))
+    return dict(realms=grouped, servers=servers, sessions=[sessions[k] for k in sorted(sessions)],
+                clients=clients)
+
+
+def build(panes, seats, since, now, shape, ttys=None, work=None, gone=()):
+    """The line to print, and the key that decides whether to print it."""
+    snap = snapshot(panes, seats, since, now, shape == "flat", work, gone)
+    if shape != "full":
+        return snap, sans_age(snap)
+    env = full(panes, seats, snap, ttys)
+    return env, json.dumps(dict(env, realms=sans_age(snap)), sort_keys=True)
+
+
+def sans_age(snap):
+    """The snapshot with every `age` gone: what decides whether to print."""
+    if isinstance(snap, list):
+        return json.dumps([{k: v for k, v in r.items() if k != "age"} for r in snap], sort_keys=True)
+    return json.dumps({realm: [dict(p, seats=[{k: v for k, v in s.items() if k != "age"}
+                                              for s in p["seats"]]) for p in projs]
+                       for realm, projs in snap.items()}, sort_keys=True)
+
+
+def emit(snap):
+    try:
+        sys.stdout.write(json.dumps(snap, separators=(",", ":"), ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    except BrokenPipeError:
+        os._exit(0)
+
+
+def pane_set(panes):
+    return frozenset((srv, r["pane"], r["pid"], r["program"]) for srv, recs in panes.items() for r in recs)
+
+
+def ctx_of(row):
+    """A seat's context use in percent (session list's context_pct), or None
+    when it has no row or no reading."""
+    pct = (row or {}).get("context_pct")
+    return pct if isinstance(pct, int) and not isinstance(pct, bool) else None
+
+
+def reports(r):
+    """Does the pane's program report a state (OSC 7501, or @agent_state)?"""
+    return bool(r["pstate"] or r["agent_state"])
+
+
+def unseated(panes, seats):
+    """{(server, pane)} of the panes that say something (a program, a state)
+    but have no seat: a seat registers after its first state, so the join is
+    asked again (`rejoin`)."""
+    return {(srv, r["pane"]) for srv, recs in panes.items() for r in recs
+            if (r["program"] or reports(r)) and (srv, r["pane"]) not in seats}
+
+
+def rejoin(rowless, unseen, now, since_join):
+    """Ask `session list` again? ROWLESS (updated here) holds when each pane
+    in UNSEEN was first seen with no seat. A young one (ROWLESS_YOUNG) is
+    likely a seat about to register: asked every JOIN_GAP. An old one is a
+    seat with no row here, another user's or one started by hand: asked
+    every ROWLESS_GAP, so it never costs a `session list` each change."""
+    for k in [k for k in rowless if k not in unseen]:
+        del rowless[k]
+    for k in unseen:
+        rowless.setdefault(k, now)
+    if not rowless:
+        return False
+    young = any(now - first < ROWLESS_YOUNG for first in rowless.values())
+    return since_join >= (JOIN_GAP if young else ROWLESS_GAP)
+
+
+def once(only, shape):
+    panes, ttys = {}, {}
+    for name in sockets(only):
+        if not watched(name, only):
+            continue
+        recs = list_panes(name)
+        if recs is not None:
+            panes[name] = recs
+            ttys[name] = list_clients(name) or []
+    seats, listed = listing(panes) if panes else ({}, False)
+    # One join is all there is: a pane it shows to be gone gets no second look.
+    gone = set(unlisted(panes, seats, listed))
+    emit(build(panes, seats, Since(), time.time(), shape, ttys, work_rows(ask_ids(panes)), gone)[0])
+    return 0
+
+
+class Client:
+    """One control-mode client on one server, and the thread that reads it.
+    Its stdin stays open: when this process dies the pipe closes and tmux
+    ends the client, so none is left behind."""
+
+    def __init__(self, name, ino, q):
+        self.name, self.ino, self.proc = name, ino, None
+        try:
+            self.proc = subprocess.Popen(
+                ["tmux", "-N", *addr(name), "-C", "attach", "-f", "ignore-size,no-output"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, bufsize=1, errors="replace")
+            self.proc.stdin.write("refresh-client -B '%s::%s'\n" % (SUBNAME, SUB))
+            self.proc.stdin.write("refresh-client -B '%s::%s'\n" % (CSUBNAME, CSUB))
+            self.proc.stdin.flush()
+        except (OSError, BrokenPipeError):
+            q.put(("gone", name, ino, None))
+            return
+        threading.Thread(target=self.read, args=(q,), daemon=True).start()
+
+    def read(self, q):
+        readers = (("value", Control(SUBNAME)), ("clients", Control(CSUBNAME)))
+        for line in self.proc.stdout:
+            line = line.rstrip("\n")
+            # A line after an unfinished value belongs to that value alone.
+            mid = [x for x in readers if x[1].buf is not None]
+            for kind, c in mid or readers:
+                v = c.feed(line)
+                if v is not None:
+                    q.put((kind, self.name, self.ino, v))
+        q.put(("gone", self.name, self.ino, None))
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.stdin.close()
+                self.proc.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                self.proc.kill()
+
+
+def follow(only, shape):
+    q = queue.Queue()
+    clients, panes, retry = {}, {}, {}     # name -> Client; name -> records; name -> (at, wait)
+    unlabelled = {}                        # name -> (inode, when to ask again)
+    ttys = {}                              # name -> its real clients
+    seats, last_set, last_join, last = {}, None, 0.0, None
+    listed = False         # did the last `session list` give any row
+    rowless = {}           # (server, pane) -> when first seen with no seat
+    rowless_at, due = {}, None   # for lost(): first missed by a join; join again at
+    ctx_at = time.time() + CTX_EVERY
+    work, asked, work_at, flying = {}, (), 0.0, False   # the answers; the ids last asked; when next
+    since = Since()
+
+    def bye(*_):
+        for c in clients.values():
+            c.stop()
+        os._exit(0)
+    signal.signal(signal.SIGTERM, bye)
+    signal.signal(signal.SIGINT, bye)
+
+    rescan_at = 0.0
+    while True:
+        now = time.time()
+        dirty = False
+        if now >= rescan_at:
+            live = sockets(only)
+            for name in list(clients):
+                if name not in live or clients[name].ino != live[name]:
+                    clients.pop(name).stop()
+                    retry.pop(name, None)
+                    ttys.pop(name, None)
+                    if panes.pop(name, None) is not None:
+                        dirty = True
+            for name in [n for n in unlabelled if n not in live]:
+                del unlabelled[name]
+            for name, ino in live.items():
+                if name in clients:
+                    continue
+                ino_then, ask_at = unlabelled.get(name, (None, 0.0))
+                if ino_then == ino and now < ask_at:
+                    continue                     # no label when last asked
+                # A dead socket is asked again each rescan, by a connect: no fork.
+                if not answers(name):
+                    continue
+                if only or label(name):
+                    unlabelled.pop(name, None)
+                    clients[name] = Client(name, ino, q)
+                else:
+                    unlabelled[name] = (ino, now + UNLABELLED_RECHECK)
+            rescan_at = now + RESCAN
+        for name, (at, wait) in list(retry.items()):
+            if now >= at and name in clients:
+                if not answers(name):            # still dead: wait longer, no fork
+                    wait = min(RETRY_MAX, wait * 2)
+                    retry[name] = (now + wait, wait)
+                    continue
+                c = clients[name]
+                clients[name] = Client(name, c.ino, q)
+                retry[name] = (float("inf"), wait)
+        wake = min([rescan_at, ctx_at] + ([work_at] if asked else [])
+                   + ([due] if due else []) + [at for at, _ in retry.values()])
+        try:
+            kind, name, ino, value = q.get(timeout=max(0.05, wake - time.time()))
+        except queue.Empty:
+            kind = None
+        if kind == "work":
+            # The answer of the asking thread: None keeps what was known.
+            flying = False
+            if value is not None and value != work:
+                work, dirty = value, True
+        elif kind is not None:
+            c = clients.get(name)
+            if c is None or c.ino != ino:
+                pass                             # an old client's news
+            elif kind == "gone":
+                # Its session went (detach-on-destroy), or the server did, or
+                # the attach failed. Keep its panes as they were; attach again
+                # soon, then less and less often.
+                wait = min(RETRY_MAX, max(1.0, retry.get(name, (0, 0.5))[1] * 2))
+                retry[name] = (time.time() + wait, wait)
+            elif kind == "clients":
+                ttys[name] = parse_clients(value, name)
+                # Before the server's first panes value there is nothing to
+                # print it in: the clients wait for it.
+                dirty = dirty or name in panes
+            else:
+                retry.pop(name, None)
+                panes[name] = parse(value)
+                dirty = True
+        if time.time() >= ctx_at:
+            # Context moves with every turn and pushes nothing: ask for it.
+            ctx_at = time.time() + CTX_EVERY
+            if panes:
+                (seats, listed), last_join, dirty = listing(panes), time.time(), True
+        if due and time.time() >= due:
+            # A pane with an ask and no row: ask once more before dropping it.
+            (seats, listed), last_join, dirty = listing(panes), time.time(), True
+        ids = ask_ids(panes)
+        if not ids:
+            asked = ()
+        elif not flying and (ids != asked or time.time() >= work_at):
+            # Off this loop: atom may be slow, and the feed must not wait on it.
+            flying, asked, work_at = True, ids, time.time() + WORK_EVERY
+            threading.Thread(target=lambda ids=ids: q.put(("work", None, None, work_rows(ids))),
+                             daemon=True).start()
+        if not dirty:
+            continue
+        now = time.time()
+        ps = pane_set(panes)
+        if ps != last_set or rejoin(rowless, unseated(panes, seats), now, now - last_join):
+            (seats, listed), last_set, last_join = listing(panes), ps, now
+        gone, due = lost(rowless_at, unlisted(panes, seats, listed), last_join)
+        snap, key = build(panes, seats, since, now, shape, ttys, work, gone)
+        if key != last:
+            last = key
+            emit(snap)
+
+
+def main(argv):
+    shape = "flat" if "--flat" in argv else "full" if "--full" in argv else ""
+    only, it = [], iter(argv)
+    for a in it:
+        if a in ("-L", "-S"):
+            only.append(next(it))
+    if "--follow" in argv:
+        return follow(only, shape)
+    return once(only, shape)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

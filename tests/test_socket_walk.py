@@ -29,6 +29,7 @@ SIDEBAR = os.path.join(support.BIN, "tmux-sidebar")
 DEAD = 40
 
 
+@support.needs_host
 class Render(unittest.TestCase):
 
     def setUp(self):
@@ -110,6 +111,7 @@ def server_argv(pid):
     return r.stdout.strip() or None
 
 
+@support.needs_host
 class Teardown(unittest.TestCase):
     """SV-164: a Render test stops its walkstore server, not just the walk one.
 

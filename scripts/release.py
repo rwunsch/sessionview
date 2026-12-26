@@ -19,7 +19,7 @@ tracks no fragment under changelog.d/ -> commit "chore: release vX.Y.Z", the
 files by name and the deletions -> annotated tag vX.Y.Z. Never
 pushes: it prints the push line, the branch by name and then the one release
 tag by its full refname, never a push of all tags (that sends every local
-tag: fallback/*, export/*, ready/*). Refuses a dirty tree, a detached HEAD, a
+tag: fallback/*, export/*, egg/*). Refuses a dirty tree, a detached HEAD, a
 missing CHANGELOG, a missing [Unreleased], a missing __version__, a uv.lock
 without exactly one root sessionview block holding one version line, a bad
 fragment, a fragment git does not track, a tracked file under changelog.d/
@@ -175,7 +175,7 @@ def push_line(branch: str, tag: str) -> str:
     """The push to run after a release: the branch by name, then THIS tag by its refname.
 
     Never a push of all tags: that sends every local tag (fallback/*, export/*,
-    ready/*).
+    egg/*).
     `make push` runs the same two pushes.
     """
     return f"git push origin {branch} && git push origin refs/tags/{tag}"

@@ -268,11 +268,13 @@ class Refusals(unittest.TestCase):
                  "SESSIONKIT=" + os.path.join(self._tmp.name, "no-kit"))
         self.assertRefused(r, "set SESSIONKIT", "pypi_readme.py")
 
+    @support.needs_host  # the kit's script is in a sibling repo
     @unittest.skipUnless(os.path.isfile(SCRIPT), KIT_SKIP)
     def test_refuses_when_the_tag_is_not_on_the_public_remote(self):
         r = make(self.src, "pypi-dist", "PUBLIC_REMOTE=" + self.empty, "SESSIONKIT=" + KIT_DIR)
         self.assertRefused(r, "v%s is not on %s" % (version(), self.empty))
 
+    @support.needs_host  # the kit's script is in a sibling repo
     @unittest.skipUnless(os.path.isfile(SCRIPT), KIT_SKIP)
     def test_refuses_when_the_local_tag_was_moved_off_the_public_one(self):
         # The public repo tags commit A; a clone of the fixture then moves its
@@ -292,6 +294,7 @@ class Refusals(unittest.TestCase):
         self.assertRefused(r, "%s differs" % tag, commit_a, commit_b, public, src=moved)
 
 
+@support.needs_host  # the kit's script in a sibling repo, and uv build's backend from the net or its cache
 @unittest.skipUnless(have_tools(), TOOLS_SKIP)
 @unittest.skipUnless(os.path.isfile(SCRIPT), KIT_SKIP)
 class PypiDist(unittest.TestCase):

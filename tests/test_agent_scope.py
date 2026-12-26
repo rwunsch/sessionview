@@ -389,6 +389,7 @@ NAMES = {n for n, _ in RENDER_ROWS}
 ESC_SGR = re.compile(r"\x1b\[[0-9;]*m")
 
 
+@support.needs_host
 class RenderScope(ViewBase):
     """render_base() under each scope: the rows kept, the heading word, its
     light and its click span, hide over a pin, and what each scope costs."""
@@ -521,6 +522,7 @@ class RenderScope(ViewBase):
         self.assertIn(f"--store {self.fx.path('fx-legacy')}", calls[0])
 
 
+@support.needs_host
 class ClickScope(ViewBase):
     """10. The mouse loop end to end: a real sidebar in a pane on the private
     server; a left click on the heading word cycles all, store, project, all."""

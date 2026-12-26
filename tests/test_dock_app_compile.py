@@ -306,6 +306,7 @@ class ItermGuardTest(unittest.TestCase):
         self.assertIsNone(handler("on isRunning(p)\nend isRunning\n", "itermFound"))
 
 
+@support.needs_host
 @unittest.skipUnless(shutil.which("osacompile"), OSACOMPILE_SKIP)
 class CompileTest(unittest.TestCase):
     """osacompile, into $TMPDIR scratch, never ~/Applications."""

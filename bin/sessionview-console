@@ -1,0 +1,52 @@
+#!/bin/bash
+# sessionview-console - the console panes already open.
+#
+#   sessionview console rehook [--dry-run] [--socket NAME]
+#
+# A console (a window entry's `console: true`: the git tab's shell under
+# lazygit) is sized by two hooks on its window, set when its session was built.
+# A change to the size rule (lib/console.sh) or to `console_height` reaches the
+# tabs already open only when their hooks are set again. `rehook` finds every
+# window on the server whose window-pane-changed hook is a console hook (it
+# names the console's pane id), checks that pane is still in that window, and
+# sets both hooks again from lib/console.sh, with console_height from the home
+# layer. It prints one line per console. --dry-run prints the same lines and
+# changes nothing.
+#
+# --socket NAME: the tmux server (default: the one in $TMUX, else `default`).
+# A taskmaster store's server (tm-store-NAME) is rehooked by naming it.
+# Exit: 0 done (also when there is no server, or no console), 2 usage.
+# (end of usage)
+set -u
+SESSIONVIEW_ROOT="${SESSIONVIEW_ROOT:-$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/.." && pwd)}"
+usage_text() { sed -n '/^# (end of usage)$/q;/^[^#]/q;2,$p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { if [ "${1:-0}" = 0 ]; then usage_text; else usage_text >&2; fi; exit "${1:-0}"; }
+VERB=""; DRY=0; SOCK="${SESSIONVIEW_SOCK:-}"
+while [ $# -gt 0 ]; do case "$1" in
+  -h|--help) usage 0;;
+  --dry-run|-n) DRY=1;;
+  --socket) [ $# -ge 2 ] || usage 2; SOCK="$2"; shift;;
+  -*) echo "sessionview-console: unknown flag $1" >&2; usage 2;;
+  rehook) [ -z "$VERB" ] || usage 2; VERB="$1";;
+  *) echo "sessionview-console: unknown verb $1" >&2; usage 2;;
+esac; shift; done
+[ "$VERB" = rehook ] || usage 2
+. "$SESSIONVIEW_ROOT/lib/console.sh"
+if [ -z "$SOCK" ]; then SOCK="$(basename "${TMUX%%,*}" 2>/dev/null)"; SOCK="${SOCK:-default}"; fi
+tmux() { command tmux -L "$SOCK" "$@"; }
+tmux list-sessions >/dev/null 2>&1 || { echo "no tmux server on $SOCK: nothing to rehook"; exit 0; }
+console_target_from_config
+n=0
+while read -r wid wname; do
+  hook="$(tmux show-hooks -w -t "$wid" window-pane-changed 2>/dev/null)"
+  [[ "$hook" =~ \#\{P:\#\{\?\#\{==:\#\{pane_id\},(%[0-9]+)\},1,\}\} ]] || continue
+  p="${BASH_REMATCH[1]}"
+  [ "$(tmux display-message -p -t "$p" '#{window_id}' 2>/dev/null)" = "$wid" ] || continue
+  n=$((n + 1))
+  if [ "$DRY" = 1 ]; then echo "would rehook $wname (console $p): console_height $CON_Y"; continue; fi
+  tmux set-hook -w -t "$wid" window-pane-changed "$(console_hook "$p" focus)" \
+    && tmux set-hook -w -t "$wid" window-resized "$(console_hook "$p" resize)" \
+    && echo "rehooked $wname (console $p): console_height $CON_Y"
+done < <(tmux list-windows -a -F '#{window_id} #{session_name}:#{window_index}' 2>/dev/null)
+[ "$n" -gt 0 ] || echo "no console on $SOCK: nothing to rehook"
+exit 0

@@ -38,6 +38,28 @@ Look: herdr's, copied not invented. Rows are one line each, to save
 space; ONE TAB in a format means "right-align the rest", herdr's paired
 labels.
 
+- `sidebar` (classic|agents) - which sidebar the frame's left pane runs.
+  `classic` is the one described here. `agents` is `sessionview agents`:
+  one realm at a time, its agents grouped Needs you, Working, Waiting and
+  Free, each with the ask it holds, then the realm's spaces. Read each
+  time the sidebar starts, so `sessionview config set sidebar agents`
+  and then `q` in the sidebar flips it; any other value runs `classic`.
+  The `agents_*` keys shape `agents`; the others shape `classic`.
+- `agents_view` `agents_views` - the agents sidebar's views by name, and
+  the one shown (`v` steps to the next). A view lists `sections`, top to
+  bottom: `realm`, `agents`, `spaces`, `census`, `find` (the finder's
+  row at the foot). An `agents` section may
+  set `title`, `group` (stage|space|none), `row` (name, ask, space, ctx),
+  `second` (ask|doing), `meter` (ctx), `roomy` and `idle`. A view says
+  what is shown and never how it is drawn; a key the sidebar does not
+  know draws one note row and is ignored.
+- `agents_look` `agents_looks` - its colours by name, and the one used
+  (`1`-`9` pick by place). A look sets `surface` `text` `muted` `line`
+  `blocked` `error` `working` `done` `accent`, each `#rrggbb`.
+- `agents_dense` `agents_corners` (notch|outline|square|soft)
+  `agents_pills` - no blank rows; how the row this frame is on is marked;
+  counts in a rounded chip. `soft` and the chips need a Nerd Font. `d`,
+  `c` and `r` in that sidebar change them and write them to your file.
 - `width` `refresh` - sidebar columns; seconds between renders.
 - `popup_bg` - the tab-bar colour, reused for the menu box.
 - `selected_fg` `selected_bold` - the selected row, a lot brighter. Not
@@ -53,13 +75,20 @@ labels.
   down the list. `project_gap` = blank rows between projects, 1 for a
   touchscreen.
 - `ready_glyph` `ready_format` - the `{ready}` project field (and
-  `{ready_n}`, the bare count): unmerged `ready/*` tags, the reviewed work
-  waiting to be merged, as 3🥚 on the right of the row, "" when none, ?🥚
-  when no default branch resolves. The count sits LEFT of the glyph, so the
-  glyphs line up in a column. `ready_format: "{glyph}"` hides the count.
+  `{ready_n}`, the bare count): the project's open eggs, the reviewed work
+  waiting to be merged, as `git egg tags --local --open` lists them, one per
+  branch, as 3🥚 on the right of the row; "" when none, and when git has
+  no `git egg` at all; ?🥚 when it cannot tell (no default branch to
+  measure against, or a `git egg` that fails). The count
+  sits LEFT of the glyph, so the glyphs line up in a column.
+  `ready_format: "{glyph}"` hides the count.
 - `ready_window` - a click on the badge opens this tab of the project
   (default `git`: lazygit, where the tags are), then switches to it, so
   you see what the tags are; "" turns that off.
+- `console_height` - how tall a console (the git tab's shell under
+  lazygit) opens when you click into it: "20" lines (the default) or
+  "N%" of the window. A click only ever grows it; leaving folds it to one
+  row. `sessionview console rehook` brings open tabs up to date.
 - `agent_format` `agent_format2` `agent_two_line` `agent_gap` (blank rows
   between agents, like `project_gap`) - fields: everything
   `session list --json` returns plus glyph idle idle_m runtime ctx window

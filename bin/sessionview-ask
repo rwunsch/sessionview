@@ -1,0 +1,509 @@
+#!/bin/sh
+''':'
+# Started by sh: re-run this file with a Python 3.11 or newer. The rest of
+# the file is Python; to Python, these lines are one string. Stdlib only.
+# -h/--help and every argument are checked here, in sh, before any Python
+# runs: a bad argument is exit 2, the usage on stderr, nothing asked of atom.
+usage() { cat <<'USAGE'
+sessionview-ask - one ask on a page: the root it serves and the chain down to it.
+
+usage: sessionview ask ID
+       sessionview ask ID --plain [--cols N] [--rows N]
+
+ID is an atom's Message-ID, as a pane holds it in @ask. The page shows the
+root ask ID serves, how far that root is and whose turn, the atoms from
+the root down to ID, and the text of one of them: the root's first. In a
+terminal: Up and Down (or k and j, or a click on its row) pick an atom of
+the chain; Space, b, PageDown, PageUp and the wheel move its text; q or
+Esc closes. The agents sidebar opens it in a tmux popup when you click a
+seat's work.
+
+  --plain   print the page once as text, with no colour, and exit
+  --cols N  that page's width in columns (default 80)
+  --rows N  its height in rows (default 40)
+
+The root, its stage and the chain come from `atom asks --root ID --path`,
+and an atom's text from `atom read`. With an atomnote that has no --path
+the page shows the root and ID alone. Exit 1 when atom is missing or
+cannot say what ID is.
+USAGE
+}
+refuse() { echo "sessionview-ask: $1" >&2; usage >&2; exit 2; }
+prev=""; id=""; plain=""; sized=""
+for a in "$@"; do
+  case "$prev" in
+    --cols|--rows)
+      case "$a" in ""|*[!0-9]*) refuse "$prev needs a number";; esac
+      prev=""; continue;;
+  esac
+  case "$a" in
+    -h|--help) usage; exit 0;;
+    --cols|--rows) prev="$a"; sized=1;;
+    --plain) plain=1;;
+    -*) refuse "unknown argument '$a'";;
+    *) [ -z "$id" ] || refuse "one ID at a time: '$a' is a second"; id="$a";;
+  esac
+done
+[ -z "$prev" ] || refuse "$prev needs a value"
+[ -n "$id" ] || refuse "needs an ID"
+if [ -n "$sized" ] && [ -z "$plain" ]; then refuse "--cols and --rows go with --plain"; fi
+[ -n "${SESSIONVIEW_PYTHON:-}" ] && exec "$SESSIONVIEW_PYTHON" "$0" "$@"
+for p in python3.14 python3.13 python3.12 python3.11 python3; do
+  command -v "$p" >/dev/null 2>&1 || continue
+  "$p" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null && exec "$p" "$0" "$@"
+done
+echo "sessionview-ask: needs Python 3.11 or newer and found none on PATH (macOS ships 3.9)." >&2
+exit 1
+':'''
+__doc__ = """sessionview-ask: one ask on a page.
+
+page() is pure: what atom said, which atom of the chain is picked, its
+text and a size go in; the rows and what a click on each row picks come
+out. chain() and text() ask atom. Page is the live part: the keys, the
+mouse and the terminal; it reads atom on a thread, so the page is up
+before atom answers. The sh above checked the arguments.
+
+Colour, cut() and paint() are the agents sidebar's own: this file loads
+bin/sessionview-agents beside it, so the two are drawn by one look.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import textwrap
+import threading
+import tty
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ATOM = os.environ.get("SESSIONVIEW_ATOM", "atom")
+ASK_TIMEOUT = 15.0
+MOUSE = re.compile(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])")
+TOKEN = re.compile(r"\x1b\[[0-9;]*[A-Za-z~]|\x1bO[A-Za-z]|[\s\S]")
+BANNER = re.compile(r"^==> (.*) <==$")
+DEEP = 6                                          # a chain row is indented this many levels at most
+KEYS = "↑↓ pick   space b scroll   q close"
+
+
+def bar_code():
+    """bin/sessionview-agents as a module: its look, colours(), mix(), cut() and paint()."""
+    loader = importlib.machinery.SourceFileLoader("sessionview_agents", os.path.join(HERE, "sessionview-agents"))
+    spec = importlib.util.spec_from_loader("sessionview_agents", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+A = bar_code()
+
+
+def bare(ident):
+    return ident.strip().strip("<>").strip()
+
+
+def ask_atom(args, run=subprocess.run):
+    """atom ARGS: its stdout, or None when it is missing, fails or is slow."""
+    try:
+        r = run([ATOM, *args], capture_output=True, text=True, timeout=ASK_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def chain(ident, run=subprocess.run):
+    """What atom says of IDENT: {id, title, root, root_title, stage, whose, path}, the
+    path a list of {id, type, title} from the root down to IDENT. An atomnote with no
+    --path gives the root and IDENT alone; an atom with no root is a path of itself.
+    None when atom cannot say, or knows no atom by that id."""
+    for flags in (["--path"], []):
+        out = ask_atom(["asks", "--root", "<%s>" % bare(ident), *flags, "-f", "json"], run)
+        try:
+            rows = json.loads(out) if out else None
+        except ValueError:
+            rows = None
+        if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+            break
+    else:
+        return None
+    row = {k: str(rows[0].get(k) or "") for k in ("id", "title", "root", "root_title", "stage", "whose")}
+    if not row["title"]:
+        return None
+    path = [{k: str(p.get(k) or "") for k in ("id", "type", "title")}
+            for p in rows[0].get("path") or [] if isinstance(p, dict) and p.get("id")]
+    if not path:
+        path = [{"id": row["id"], "type": "", "title": row["title"]}]
+        if row["root"] and bare(row["root"]) != bare(row["id"]):
+            path.insert(0, {"id": row["root"], "type": "ask", "title": row["root_title"]})
+    return dict(row, path=path)
+
+
+def text(ident, run=subprocess.run):
+    """(meta, body) of the atom IDENT from `atom read`: meta is its banner's words (type,
+    date, signature), body its lines under its title. ("", []) when atom cannot read it."""
+    out = ask_atom(["read", "<%s>" % bare(ident)], run)
+    if out is None:
+        return "", []
+    lines = out.splitlines()
+    meta = ""
+    m = BANNER.match(lines[0]) if lines else None
+    if m:                                         # banner, id, blank, title, blank: then the body
+        meta = m.group(1)
+        lines = lines[1:]
+        for skip in (lambda s: s.startswith("<"), lambda s: not s.strip(),
+                     lambda s: bool(s.strip()), lambda s: not s.strip()):
+            if lines and skip(lines[0]):
+                lines = lines[1:]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return meta, lines
+
+
+def wrapped(lines, width):
+    out = []
+    for raw in lines:
+        out += textwrap.wrap(raw.expandtabs(4), width, break_long_words=True, break_on_hyphens=False) or [""]
+    return out
+
+
+def page(row, pick=0, read=None, size=(80, 40), scroll=0, look=None, you="", note=""):
+    """Draw the page. Returns (lines, hits, most): `size[1]` rows of `size[0]` columns,
+    {row: index into the chain} for what a click there picks, and the furthest SCROLL
+    that still shows text.
+
+    row is chain()'s answer, or None while atom has not said (NOTE says why). pick is
+    the atom of row["path"] whose text shows. read is (meta, body) for it, or None
+    while it is being read. you is the name whose turn is drawn in the accent."""
+    P = A.colours({**A.LOOK, **(look or {})})
+    sf, tx, mu, ln, ac = P["surface"], P["text"], P["muted"], P["line"], P["accent"]
+    W, H = size
+    out, hits = [], {}
+
+    def line(segs=(), key=None, bar=False):
+        used, cells = 2, [A.paint("▌ " if bar else "  ", ac, sf)]
+        for words, fg, bold in segs:
+            words = A.cut(words, max(0, W - 2 - used))
+            used += A.cols(words)
+            cells.append(A.paint(words, fg, sf, bold))
+        cells.append(A.paint(" " * max(0, W - used), tx, sf))
+        if key is not None:
+            hits[len(out)] = key
+        out.append("".join(cells))
+
+    foot = [(KEYS, A.mix(sf, mu, 0.75), False)]
+    if row is None:
+        line()
+        line([(note or "reading the ask…", mu, False)])
+        while len(out) < H - 1:
+            line()
+        line(foot)
+        return out[:H], hits, 0
+
+    path = row["path"]
+    pick = max(0, min(pick, len(path) - 1))
+    line()
+    for part in (textwrap.wrap(row["root_title"] or row["title"], W - 4) or [""])[:2]:
+        line([(part, tx, True)])
+    if row["stage"]:
+        whose = [(" · " + row["whose"], ac if row["whose"] == you else A.mix(sf, mu, 0.8), False)]
+        line([(row["stage"], A.mix(sf, mu, 0.8), False)] + (whose if row["whose"] else []))
+    line()
+    kind = max([len(p["type"]) for p in path] + [4])
+    for i, p in enumerate(path):
+        lead = "  " * min(max(i - 1, 0), DEEP) + ("└ " if i else "")
+        on = i == pick
+        line([(lead, A.mix(sf, ln, 0.9), False),
+              (p["type"].ljust(kind) + "  ", A.mix(sf, mu, 0.9 if on else 0.6), False),
+              (p["title"], tx if on else A.mix(sf, tx, 0.62), on)], key=i, bar=on)
+    line()
+    line([("─" * (W - 4), A.mix(sf, ln, 0.9), False)])
+    meta, body = read if read is not None else ("", None)
+    if body is None:
+        rows = ["reading…"]
+    else:
+        rows = wrapped(body, max(10, W - 4)) or ["(no text: its title is all it says)"]
+    room = max(1, H - len(out) - (2 if meta else 1) - 1)
+    most = max(0, len(rows) - room)
+    scroll = max(0, min(scroll, most))
+    if meta:
+        line([(meta, A.mix(sf, mu, 0.7), False)])
+    line()
+    for words in rows[scroll:scroll + room]:
+        line([(words, A.mix(sf, tx, 0.9) if body is not None else mu, False)])
+    while len(out) < H - 1:
+        line()
+    where = "%d-%d of %d" % (scroll + 1, min(len(rows), scroll + room), len(rows)) if most else ""
+    gap = max(1, W - 4 - A.cols(KEYS) - A.cols(where))
+    line(foot + [(" " * gap + where, A.mix(sf, mu, 0.75), False)])
+    return out[:H], hits, most
+
+
+def backdrop(server, client, cols, rows, run=subprocess.run):
+    """CLIENT's visible screen on SERVER as ROWS plain lines of COLS columns: each pane of
+    its current window, as `capture-pane -p` gives it, at its offset (below a status line
+    on top). [] when there is no server or client, or any tmux call fails."""
+    if not (server and client):
+        return []
+
+    def ask(*args):
+        try:
+            r = run(A.tmux_argv(server, *args), capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return r.stdout if r.returncode == 0 and r.stdout is not None else None
+
+    out = ask("display-message", "-c", client, "-p", "#{window_id} #{status} #{status-position}")
+    words = (out or "").split()
+    if not words:
+        return []
+    status = words[1] if len(words) > 1 else "off"
+    lift = 0
+    if len(words) > 2 and words[2] == "top" and status != "off":
+        lift = 1 if status == "on" else int(status) if status.isdigit() else 0
+    out = ask("list-panes", "-t", words[0], "-F", "#{pane_id} #{pane_left} #{pane_top} #{pane_width} #{pane_height}")
+    if not out:
+        return []
+    screen = [[" "] * cols for _ in range(rows)]
+    for row in out.splitlines():
+        parts = row.split()
+        if len(parts) != 5 or not all(x.isdigit() for x in parts[1:]):
+            return []
+        left, top, width, height = (int(x) for x in parts[1:])
+        shot = ask("capture-pane", "-p", "-t", parts[0])
+        if shot is None:
+            return []
+        for i, words_ in enumerate(shot.splitlines()[:height]):
+            y = top + lift + i
+            if not 0 <= y < rows:
+                continue
+            x = left
+            for ch in A.cut(words_.expandtabs(8), width):
+                w = A.cols(ch)
+                if w <= 0:
+                    continue
+                if x + w > min(cols, left + width):
+                    break
+                screen[y][x] = ch
+                for k in range(1, w):
+                    screen[y][x + k] = ""
+                x += w
+    return ["".join(r) for r in screen]
+
+
+def box(size):
+    """(left, top, cols, rows) of the page's box on a screen of SIZE: PAGE_SIZE of it,
+    centred; its frame is the outer ring, the page inside it."""
+    W, H = size
+    pw, ph = (int(x.rstrip("%")) for x in A.PAGE_SIZE)
+    w, h = max(3, min(W, W * pw // 100)), max(3, min(H, H * ph // 100))
+    return (W - w) // 2, (H - h) // 2, w, h
+
+
+def screen(lines, back, size, look=None):
+    """The whole screen: BACK (backdrop() lines) dimmed in the muted colour on the
+    surface, and the page's LINES in a rounded box of the look's line colour, centred."""
+    P = A.colours({**A.LOOK, **(look or {})})
+    sf, mu, ln = P["surface"], P["muted"], P["line"]
+    W, H = size
+    left, top, w, h = box(size)
+    out = []
+    for y in range(H):
+        under = A.cut(back[y], W) if y < len(back) else ""
+        under += " " * max(0, W - A.cols(under))
+        if not top <= y < top + h:
+            out.append(A.paint(under, mu, sf))
+            continue
+        if y == top or y == top + h - 1:
+            edge = ("╭" if y == top else "╰") + "─" * (w - 2) + ("╮" if y == top else "╯")
+            middle = A.paint(edge, ln, sf)
+        else:
+            row = lines[y - top - 1] if 0 <= y - top - 1 < len(lines) else A.paint(" " * (w - 2), mu, sf)
+            middle = A.paint("│", ln, sf) + row + A.paint("│", ln, sf)
+        out.append(A.paint(span(under, 0, left), mu, sf) + middle
+                   + A.paint(span(under, left + w, W), mu, sf))
+    return out
+
+
+def span(words, start, end):
+    """The columns START to END of WORDS, padded with spaces to that width."""
+    got, at = [], 0
+    for ch in words:
+        w = A.cols(ch)
+        if at >= start and at + w <= end:
+            got.append(ch)
+        elif start < at + w and at < start:
+            got.append(" " * (at + w - start))
+        at += w
+    words = "".join(got)
+    return words + " " * max(0, end - start - A.cols(words))
+
+
+class Close(Exception):
+    """q or Esc."""
+
+
+class Page:
+    def __init__(self, ident, run=subprocess.run, cfg=None):
+        self.ident, self.run = ident, run
+        cfg = cfg or {}
+        looks = cfg.get("agents_looks") if isinstance(cfg.get("agents_looks"), dict) else {}
+        self.look = looks.get(cfg.get("agents_look")) or {}
+        self.you = cfg.get("agents_you") if isinstance(cfg.get("agents_you"), str) else ""
+        self.row, self.note = None, ""
+        self.texts = {}                           # {chain index: (meta, body)}
+        self.pick, self.scroll, self.most, self.hits = 0, 0, 0, {}
+        self.at = (0, 0, 0, 0)                    # the box on screen: left, top, cols, rows
+        self.back = []                            # the screen behind, backdrop()
+        self.wake_r, self.wake_w = os.pipe()
+        os.set_blocking(self.wake_w, False)
+
+    def poke(self):
+        try:
+            os.write(self.wake_w, b"x")
+        except OSError:
+            pass
+
+    def load(self):
+        """Ask atom for the chain, then for each atom's text, the root's first."""
+        row = chain(self.ident, self.run)
+        if row is None:
+            self.note = "atom cannot say what %s is" % self.ident
+            return self.poke()
+        self.row = row
+        self.poke()
+        for i, p in enumerate(row["path"]):
+            self.texts[i] = text(p["id"], self.run)
+            self.poke()
+
+    def move(self, to):
+        if self.row and 0 <= to < len(self.row["path"]) and to != self.pick:
+            self.pick, self.scroll = to, 0
+
+    def roll(self, by):
+        self.scroll = max(0, min(self.most, self.scroll + by))
+
+    def keys(self, data, rows):
+        last = 0
+        for m in MOUSE.finditer(data):
+            self.typed(data[last:m.start()], rows)
+            last = m.end()
+            b, x, y, press = int(m.group(1)), int(m.group(2)) - 1, int(m.group(3)) - 1, m.group(4) == "M"
+            left, top, w, h = self.at
+            if w and h:                           # a framed box: rows within it, under its edge
+                if press and not b & 64 and not (left <= x < left + w and top <= y < top + h):
+                    raise Close                   # a press on the backdrop
+                y -= top + 1
+            if b & 64:                            # the wheel
+                self.roll(3 if b & 1 else -3)
+            elif press and b & 67 == 0 and y in self.hits:
+                self.move(self.hits[y])
+        self.typed(data[last:], rows)
+
+    def typed(self, words, rows):
+        leap = max(1, rows - 12)
+        for ch in TOKEN.findall(words):
+            if ch in ("q", "\x1b"):
+                raise Close
+            if ch in ("k", "\x1b[A", "\x1bOA"):
+                self.move(self.pick - 1)
+            elif ch in ("j", "\x1b[B", "\x1bOB"):
+                self.move(self.pick + 1)
+            elif ch in (" ", "\x1b[6~"):
+                self.roll(leap)
+            elif ch in ("b", "\x1b[5~"):
+                self.roll(-leap)
+
+    def draw(self, size):
+        lines, self.hits, self.most = page(self.row, self.pick, self.texts.get(self.pick), size,
+                                           self.scroll, self.look, self.you, self.note)
+        return lines
+
+    def seen(self, size):
+        """The page's rows on a screen of SIZE: the box's height inside its frame, so a
+        leap keeps its overlap with what was shown."""
+        return box(size)[3] - 2
+
+    def frame(self, size):
+        """The whole screen: the backdrop, and the page drawn inside its box."""
+        self.at = box(size)
+        _, _, w, h = self.at
+        return screen(self.draw((w - 2, h - 2)), self.back, size, self.look)
+
+    def loop(self, out, fd):
+        threading.Thread(target=self.load, daemon=True).start()
+        size = shutil.get_terminal_size()
+        self.back = backdrop(os.environ.get("SESSIONVIEW_ASK_SERVER", ""),
+                             os.environ.get("SESSIONVIEW_ASK_CLIENT", ""), size[0], size[1], self.run)
+        shown = None
+        while True:
+            ready, _, _ = select.select([fd, self.wake_r], [], [], 1.0)
+            if self.wake_r in ready:
+                os.read(self.wake_r, 4096)
+            size = shutil.get_terminal_size()
+            if fd in ready:
+                self.keys(os.read(fd, 4096).decode("utf-8", "ignore"), self.seen(tuple(size)))
+            lines = self.frame(tuple(size))
+            if lines != shown:
+                shown = lines
+                out.write("\x1b[?2026h\x1b[H" + "\r\n".join(lines) + "\x1b[0m\x1b[?2026l")
+                out.flush()
+
+
+def settings():
+    try:
+        return A.settings()
+    except Exception:                             # a page with the default look, never no page
+        return {}
+
+
+def live(ident):
+    fd, view = sys.stdin.fileno(), Page(ident, cfg=settings())
+    old = termios.tcgetattr(fd)
+    signal.signal(signal.SIGWINCH, lambda *_: view.poke())
+    tty.setcbreak(fd)
+    sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[2J")
+    try:
+        view.loop(sys.stdout, fd)
+    except (Close, KeyboardInterrupt):
+        pass
+    finally:
+        sys.stdout.write("\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    return 0
+
+
+def main(argv):
+    ident, flat, cols, rows = "", False, 80, 40
+    it = iter(argv)
+    for a in it:
+        if a == "--cols":
+            cols = int(next(it))
+        elif a == "--rows":
+            rows = int(next(it))
+        elif a == "--plain":
+            flat = True
+        else:
+            ident = a
+    if not flat:
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            return live(ident)
+        print("sessionview-ask: the page needs a terminal; --plain prints it once without", file=sys.stderr)
+        return 2
+    row = chain(ident)
+    if row is None:
+        print("sessionview-ask: atom cannot say what %s is" % ident, file=sys.stderr)
+        return 1
+    lines, _, _ = page(row, 0, text(row["path"][0]["id"]), (cols, rows))
+    for drawn in lines:
+        print(A.plain(drawn).rstrip())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

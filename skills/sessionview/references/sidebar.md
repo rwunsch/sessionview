@@ -8,15 +8,21 @@ shows the most urgent of its agents.
 - `■` red: blocked or waiting
 - `◐` yellow: busy
 - `●` green: idle, at its prompt (also when a background shell runs)
+- an idle seat's hand: `▲` up, waits on you; `✓` finished; `◆` settled, safe to close; `◇` parked, not clean
 
 In the pickers, `●` marks a tab or session already open (an agent already
 running) and `○` one that is not.
 
 ## Ready badge (the eggs)
 
-`3🥚` on the right of a project row counts its `ready/*` tags that are not
-yet merged into the default branch. `?🥚` means no default branch was found.
-A reviewer makes one with `git ready mint` on a branch. `git ready merge`
+`3🥚` on the right of a project row counts its open eggs: the branches
+`git egg tags --local --open` lists, the egg tags not yet merged into the
+default branch. `?🥚` means it cannot tell: no default branch to measure
+against, or a `git egg` that fails (the sidebar log says which). A git with
+no `git egg` at all shows no badge, as when nothing is ready. The count
+loads in the background and appears a refresh later. It is counted again
+only when a tag or the default branch's tip moves.
+A reviewer lays one with `git egg lay` on a branch. `git egg hatch`
 merges it and the egg goes. A click on the badge opens the project's `git`
 tab (lazygit). Change the look with `ready_glyph`, `ready_format` and
 `ready_window`.
