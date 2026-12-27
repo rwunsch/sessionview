@@ -1,0 +1,9 @@
+#!/bin/bash
+# tmux on Windows is psmux, where `-L default` is a namespace of its own, not
+# the plain server. Drop it, and do not follow the calling pane's $TMUX.
+real=""
+while IFS= read -r p; do
+  case "$p" in */lib/win/tmux) ;; *) real="$p"; break;; esac
+done < <(type -ap tmux)
+[ "${1:-}" = -L ] && [ "${2:-}" = default ] && { shift 2; unset TMUX TMUX_PANE PSMUX_SESSION; }
+exec "$real" "$@"

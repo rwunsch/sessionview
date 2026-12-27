@@ -97,3 +97,11 @@ else
 fi
 unset _sv_n _sv_o _sv_h _sv_ld _sv_f
 unset -f _sv_link
+
+# Windows: psmux needs the shim in lib/win ahead of the real tmux.
+case "${OSTYPE:-}" in
+  msys*|cygwin*) case ":$PATH:" in
+           *"/lib/win:"*) ;;
+           *) PATH="$(cd "$SESSIONVIEW_ROOT/lib/win" && pwd):$PATH"; export PATH;;
+         esac;;
+esac

@@ -163,7 +163,10 @@ Behaviour:
     still cannot fit, the last row says "+N more" instead of silently
     dropping them.
 """
-import json, os, re, select, shlex, shutil, signal, subprocess, sys, termios, threading, time, tomllib, tty, unicodedata
+import json, os, re, select, shlex, shutil, signal, subprocess, sys, threading, time, tomllib, unicodedata
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from sv_term import Terminal
+import sv_win
 
 # ---- where sessionview lives (its own lean repo: a working reference
 # implementation) ---------------------------------------------------------------
@@ -1970,10 +1973,8 @@ def pick_main(kind, sess):
     if cols >= 12:                 # a pty with no size yet reports 0: keep the config width
         WIDTH = cols
     open_picker(kind, sess)
-    fd = sys.stdin.fileno()
-    old = termios.tcgetattr(fd)
+    term = Terminal()
     try:
-        tty.setcbreak(fd)
         sys.stdout.write("\033[?1000h\033[?1006h\033[?25l"); sys.stdout.flush()
         while PICKER is not None:
             try:
@@ -1987,9 +1988,9 @@ def pick_main(kind, sess):
                 lines.append(row(text, selected))
             render_picker(put, 0, h)
             draw(lines)
-            if not select.select([fd], [], [], REFRESH)[0]:
+            if not term.wait(REFRESH):
                 continue                 # nothing typed: draw again, so egg counts fill in
-            buf = os.read(fd, 64).decode(errors="ignore")
+            buf = term.read()
             for m in MOUSE_RE.finditer(buf):
                 btn, y, k = int(m.group(1)), int(m.group(3)), m.group(4)
                 t = targets.get(y - 1)
@@ -2002,7 +2003,7 @@ def pick_main(kind, sess):
                 picker_keys(keys)
     finally:
         sys.stdout.write("\033[?1006l\033[?1000l\033[?25h" + RESET); sys.stdout.flush()
-        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        term.close()
 
 # ---- remotes: one ssh per host per remote_refresh, in a thread -------------------
 REMOTE = {}                       # host -> {"agents", "sessions", "p2s", "p2w", "ok", "err", "t"}
@@ -3244,6 +3245,8 @@ def frame_pane(frame, which):
     return v or ("=" + fsess + (":0.0" if which == "side" else ":0.1"))
 
 def frame_pane_alive(frame, tty_):
+    if os.name == "nt":            # a client was found by its parent shell: it lives
+        return tty_.startswith("/dev/pts/")
     fsock, fsess = frame.split(":", 1)
     out = sh(["tmux", "-L", fsock, "list-panes", "-t", "=" + fsess, "-F", "#{pane_tty}"])
     return tty_ in out.split()
@@ -3255,8 +3258,11 @@ def frame_attach(frame, sock, session):
     fsock, fsess = frame.split(":", 1)
     tmux_bin = shutil.which("tmux") or "tmux"
     side = frame_pane(frame, "side")
+    before = sv_win.clients(sock) if os.name == "nt" else set()
     main = sh(["tmux", "-L", fsock, "split-window", "-h", "-P", "-F", "#{pane_id}",
                "-t", side, "-e", "TMUX=",
+               sv_win.attach_command(tmux_bin, sock, session)
+               if os.name == "nt" else
                "exec " + shlex.quote(tmux_bin) + " -L " + shlex.quote(sock) + " attach -t =" + shlex.quote(session)]).strip()
     if main:                      # the new pane names itself for next time
         subprocess.run(["tmux", "-L", fsock, "set", "-t", fsess, "@sessionview_main_pane", main],
@@ -3265,6 +3271,8 @@ def frame_attach(frame, sock, session):
         main = frame_pane(frame, "main")
     subprocess.run(["tmux", "-L", fsock, "resize-pane", "-t", side, "-x", str(WIDTH)])
     tty_ = sh(["tmux", "-L", fsock, "display-message", "-p", "-t", main, "#{pane_tty}"]).strip()
+    if os.name == "nt":
+        tty_ = sv_win.new_client(sock, before)
     pin = os.environ.get("SESSIONVIEW_PIN")
     if pin and tty_:
         with _open_private(pin) as f:
@@ -4197,39 +4205,21 @@ def main():
         return
     for host in CFG.get("remotes", []):
         threading.Thread(target=remote_loop, args=(host,), daemon=True).start()
-    fd = sys.stdin.fileno()
-    old = termios.tcgetattr(fd)
+    term = Terminal()
     try:
-        tty.setcbreak(fd)
         # ?1004h: FOCUS events. A click in the main section never reaches this
         # pane, but it moves focus there, and tmux (focus-events on, set by the
         # frame) then sends ESC [ O here: the menu closes on it, so a click
         # outside the sidebar, onto the main section, makes the menu disappear.
         sys.stdout.write("\033[?1000h\033[?1006h\033[?1004h\033[?25l"); sys.stdout.flush()
-        # A resize must redraw NOW. PEP 475 makes select() retry across a
-        # signal instead of returning, so the handler alone is not enough:
-        # the wakeup fd is what actually breaks the wait.
-        rfd, wfd = os.pipe()
-        os.set_blocking(wfd, False)
-        os.set_blocking(rfd, False)
-        signal.set_wakeup_fd(wfd)
-        signal.signal(signal.SIGWINCH, lambda *_: None)
-        # SIGHUP = the same clean reload as `q` (exit 0 -> the supervisor runs
-        # us again): `kill -HUP $(pgrep -f scripts/tmux-sidebar)` after an edit,
-        # so a live sidebar picks it up without a keypress.
-        signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))
+        # A resize must redraw NOW; on Unix, SIGHUP is the same clean reload as `q`.
+        term.watch()
         lines, targets = render(); draw(lines); buf = ""
         while True:
-            r, _, _ = select.select([fd, rfd], [], [], REFRESH)
-            if rfd in r:
-                try:
-                    os.read(rfd, 256)
-                except BlockingIOError:
-                    pass
+            ready = term.wait(REFRESH)
+            if ready != "input":
                 lines, targets = render(); draw(lines); continue
-            if not r:
-                lines, targets = render(); draw(lines); continue
-            buf += os.read(fd, 64).decode(errors="ignore")
+            buf += term.read()
             t_in = time.monotonic()
             keys_in = MOUSE_RE.sub("", buf).replace("\x1b[O", "").replace("\x1b[I", "")
             INPUT[0] = f"key {keys_in!r}" if keys_in else ""
@@ -4366,7 +4356,7 @@ def main():
     finally:
         tab_clear()                                 # no tab-bar glyph outlives us
         sys.stdout.write("\033[?1004l\033[?1006l\033[?1000l\033[?25h" + RESET); sys.stdout.flush()
-        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        term.close()
 
 def _excepthook(t, v, tb):
     import traceback

@@ -40,6 +40,8 @@
 # went with the frame (1fd29ce) and this rename. -h prints the usage above
 # without the comment marks, so the help reads cleanly.
 SESSIONVIEW_ROOT="${SESSIONVIEW_ROOT:-$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/.." && pwd)}"
+# Windows: the tmux shim must be ahead of psmux before the first tmux call.
+case "${OSTYPE:-}" in msys*|cygwin*) PATH="$SESSIONVIEW_ROOT/lib/win:$PATH"; export PATH;; esac
 # The header above is the usage: -h prints it, and so does an unknown word.
 # It ends at the marker line, never at a line number, so it can grow.
 usage() { sed -n '/^# (end of usage)$/q;/^[^#]/q;2,$p' "$0" | sed 's/^# \{0,1\}//'; }

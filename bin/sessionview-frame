@@ -208,13 +208,21 @@ o bind-key -T root MouseDrag1Border "resize-pane -M"
 if [ "$PANE_MENU" = true ]; then
   { . "$SESSIONVIEW_ROOT/lib/pane-menu.sh" && sv_frame_option_forward "$FRAME_SOCK"; } >/dev/null 2>&1 || true
 fi
+# psmux names a client by its pid, not by its pane's tty, so on Windows the
+# pane's client is the one that was not there before the pane was made.
+clients() { "$TMUX_BIN" -L "$SOCK" list-clients -F '#{client_tty}' 2>/dev/null; }
+BEFORE="$(clients)"
 MAIN="$(o split-window -h -P -F '#{pane_id}' -t "$SIDE" -e "TMUX=" \
-  "exec \"$TMUX_BIN\" -L \"$SOCK\" attach -t \"=$SESSION\"")"
+  "unset TMUX PSMUX_SESSION; \"$TMUX_BIN\" -L \"$SOCK\" attach -t \"=$SESSION\"; exit $?")"
 # the frame publishes its own panes, so the sidebar process (which cannot see
 # this shell's variables) addresses them the same way instead of guessing.
 o set -t "$F" @sessionview_side_pane "$SIDE"
 o set -t "$F" @sessionview_main_pane "$MAIN"
-o resize-pane -t "$SIDE" -x "$WIDTH"
+# psmux reads -x as a percentage of the window, not as columns
+case "${OSTYPE:-}" in
+  msys*|cygwin*) o resize-pane -t "$SIDE" -x "$(( (WIDTH * 100 + COLS / 2) / COLS ))";;
+  *)     o resize-pane -t "$SIDE" -x "$WIDTH";;
+esac
 # From here the sidebar holds its own width: its fit() puts the wish back on
 # every terminal resize, and remembers a border drag as the new wish. It is
 # the ONE writer of that width. The frame once also held client-attached and
@@ -238,6 +246,15 @@ o select-pane -t "$MAIN"
 # pin = the client pane's tty: that is the client the sidebar may move. Made
 # 0600: the umask is the subshell's alone, never this script's, which starts
 # the user's tmux server (a server keeps its umask for every pane it opens).
-( umask 077; o display-message -p -t "$MAIN" '#{pane_tty}' >"$PIN" )
+case "${OSTYPE:-}" in
+  msys*|cygwin*)
+    for _ in $(seq 40); do
+      NEW="$(clients | grep -vxF -- "$BEFORE" | head -n 1)"
+      [ -n "$NEW" ] && break
+      sleep 0.25
+    done
+    ( umask 077; printf '%s\n' "$NEW" >"$PIN" );;
+  *) ( umask 077; o display-message -p -t "$MAIN" '#{pane_tty}' >"$PIN" );;
+esac
 o attach -t "=$F"
 cleanup
